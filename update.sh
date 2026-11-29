@@ -133,6 +133,26 @@ _COMPONENTS=(
   "update.sh:/usr/local/bin/update"
 )
 
+# Un menu référencé par le panel ne doit jamais être installé sans ses modules.
+# Validation en amont : en cas de téléchargement impossible, conserver l'ancien panel.
+_tls_source_valid(){
+  [ -s "$1" ] && head -n 1 "$1" | grep -q '^#!.*bash' && bash -n "$1" >/dev/null 2>&1
+}
+_tls_installed_valid(){
+  [ -f "$1" ] && [ -x "$1" ] && _tls_source_valid "$1"
+}
+_tls_download_verified(){
+  local name="$1" output="$2" candidate
+  for candidate in "$name" "$name.txt"; do
+    if curl -fsSL --retry 3 --retry-delay 2 --connect-timeout 15 --max-time 120 \
+        "$REPO_RAW/$candidate" -o "$output" 2>/dev/null \
+        && _tls_source_valid "$output"; then
+      return 0
+    fi
+  done
+  return 1
+}
+
 download_one(){
   local idx="$1" pair="${_COMPONENTS[$1]}" name dest candidate ok=0
   name="${pair%%:*}"; dest="${pair##*:}"
@@ -159,6 +179,27 @@ for ((_base=0; _base<_TOTAL_FILES; _base+=_BATCH)); do
   progress_to $((5 + _done * 60 / _TOTAL_FILES)) "Téléchargement des composants"
 done
 
+# Pré-requis bloquants : une mise à jour ne doit pas ajouter l'entrée Stunnel
+# sans fournir son menu et son installateur. Une dernière tentative corrige les
+# échecs transitoires de GitHub avant de remplacer le moindre fichier du panel.
+for ((_i=0; _i<_TOTAL_FILES; _i++)); do
+  _name="${_COMPONENTS[$_i]%%:*}"
+  case "$_name" in
+    menu-ssh-tls|install-ssh-tls)
+      if [ "$(cat "$_STAGE/$_i.status" 2>/dev/null)" != ok ] \
+         || ! _tls_source_valid "$_STAGE/$_i.data"; then
+        if _tls_download_verified "$_name" "$_STAGE/$_i.data"; then
+          printf 'ok\n' > "$_STAGE/$_i.status"
+        else
+          printf '\n${RED}✘ Mise à jour interrompue : module %s indisponible ou invalide.${NC}\n' "$_name"
+          printf '${YLW}  Aucun composant du panel n’a été remplacé.${NC}\n'
+          exit 1
+        fi
+      fi
+      ;;
+  esac
+done
+
 # Installation/compare dans le processus principal : les compteurs FAILED et
 # CHANGED restent fiables et aucun sous-processus ne modifie l'état partagé.
 for ((_i=0; _i<_TOTAL_FILES; _i++)); do
@@ -174,6 +215,27 @@ for ((_i=0; _i<_TOTAL_FILES; _i++)); do
     CHANGED=$((CHANGED+1))
   else
     FAILED="$FAILED $_name"
+  fi
+done
+
+# Vérification après copie : réparer automatiquement un module absent, non
+# exécutable ou mal copié. N'agit que sur ces deux exécutables, sans service.
+for _name in menu-ssh-tls install-ssh-tls; do
+  _dest="/usr/local/bin/$_name"
+  if ! _tls_installed_valid "$_dest"; then
+    _repair="$_STAGE/repair-$_name"
+    if _tls_download_verified "$_name" "$_repair" \
+       && install -m 700 "$_repair" "$_dest" \
+       && _tls_installed_valid "$_dest"; then
+      CHANGED=$((CHANGED+1))
+      FAILED="${FAILED// $_name/}"
+      printf '\n${GRN}✔ Module %s réparé automatiquement.${NC}\n' "$_name"
+    else
+      FAILED="$FAILED $_name"
+      printf '\n${RED}✘ Module %s absent ou invalide après mise à jour ; réparation échouée.${NC}\n' "$_name"
+      printf '${YLW}  Mise à jour incomplète ; aucun redémarrage de service supplémentaire.${NC}\n'
+      exit 1
+    fi
   fi
 done
 progress_to 65 "Téléchargement terminé"
