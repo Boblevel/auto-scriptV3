@@ -265,6 +265,66 @@ def tls_info():
             "La limite d'appareils distincts n'est pas garantie derrière Stunnel.</i>" %
             (state, esc(domain), esc(port)))
 
+def tls_account_card(username, password=None, created=None, expiry=None):
+    """Fiche SSH/TLS, sans toucher aux bases de comptes SSH partagés.
+
+    Ne renvoie ni configuration SlowDNS ni clé publique DNS : elles ne sont
+    pas nécessaires pour configurer Stunnel dans HTTP Injector.
+    """
+    for row in read_file("/etc/nvpanel/db/ssh_meta").splitlines():
+        fields = row.split("|", 3)
+        if len(fields) == 4 and fields[0] == username:
+            if password is None: password = fields[1]
+            if created is None: created = fields[2]
+            if expiry is None: expiry = fields[3]
+            break
+    for row in read_file("/etc/nvpanel/db/ssh").splitlines():
+        fields = row.split()
+        if len(fields) >= 3 and fields[0] == "###" and fields[1] == username:
+            expiry = fields[2]
+            break
+    devices = "illimité"
+    for row in read_file("/etc/nvpanel/db/limit").splitlines():
+        fields = row.split()
+        if len(fields) >= 2 and fields[0] == username:
+            if fields[1].isdigit() and int(fields[1]) > 0:
+                devices = fields[1]
+            break
+    bandwidth = "illimitée"
+    for row in read_file("/etc/nvpanel/db/quota").splitlines():
+        fields = row.split()
+        if len(fields) >= 2 and fields[0] == username:
+            if fields[1].isdigit() and int(fields[1]) > 0:
+                bandwidth = "%.0f Go" % (int(fields[1]) / 1073741824)
+            break
+    status = "inconnu"
+    for row in cli("list").splitlines():
+        fields = row.split("|")
+        if len(fields) >= 5 and fields[0] == username:
+            status = fields[4]
+            break
+    marker = "🔴 " if any(x in status for x in ("expir", "verrou", "verr")) else ("🟠 " if status == "inconnu" else "🟢 ")
+    state = marker + status
+    domain = read_file("/etc/nvpanel/domain") or "(domaine absent)"
+    port = read_file("/etc/nvpanel/ssh-tls/port") or "(non configuré)"
+    return ("█║║▌║▌𝗔𝗖𝗖𝗢𝗨𝗡𝗧 𝗦𝗦𝗛-𝗨𝗗𝗣║▌║▌║█\n"
+            "==================================\n"
+            "👤  𝐔𝐬𝐞𝐫𝐧𝐚𝐦𝐞 : %s\n"
+            "🔑  𝐏𝐚𝐬𝐬𝐰𝐨𝐫𝐝 : %s\n"
+            "📱  𝐀𝐩𝐩𝐚𝐫𝐞𝐢𝐥𝐬 : %s\n"
+            "⚡  𝐁𝐚𝐧𝐝𝐰𝐢𝐝𝐭𝐡 : %s\n"
+            "📅  𝐂𝐫𝐞𝐚𝐭𝐞𝐝  : %s\n"
+            "⏳  𝐄𝐱𝐩𝐢𝐫𝐞𝐝  : %s\n"
+            "==================================\n"
+            "Hôte / SNI : %s\n"
+            "Port TLS   : %s\n"
+            "Client     : TLS/SSL (stunnel)\n"
+            "Payload    : aucun (non requis en SSH sur TLS direct)\n"
+            "==================================\n"
+            "État : %s" % (username, password or "(inconnu)", devices, bandwidth,
+                           fmt_date(created or "-"), fmt_date(expiry or "-"),
+                           domain, port, state))
+
 def tls_active():
     try:
         return subprocess.run(["systemctl", "is-active", "--quiet", "nvpanel-ssh-tls"],
@@ -280,9 +340,8 @@ def tls_kb():
          {"text": "🔍 Connexion", "callback_data": "tls:info"}],
         [{"text": "👤 Revoir un compte", "callback_data": "tls:account"}],
         [{"text": "♻️ Prolonger", "callback_data": "tls:renew"},
-         {"text": "🔒 Verrouiller", "callback_data": "tls:lock"}],
-        [{"text": "🔓 Déverrouiller", "callback_data": "tls:unlock"},
-         {"text": "🗑️ Supprimer", "callback_data": "tls:delete"}],
+         {"text": "🔐 Verrouiller / Déverrouiller", "callback_data": "tls:lockmenu"}],
+        [{"text": "🗑️ Supprimer", "callback_data": "tls:delete"}],
         [{"text": "🏠 Menu principal", "callback_data": "menu"}]
     ]}
 
@@ -635,6 +694,12 @@ def handle_callback(chat, data):
             send(chat, tls_info(), kb=tls_kb()); return
         if action == "list":
             do_list(chat, kb=tls_kb()); return
+        if action == "lockmenu":
+            send(chat, "🔐 <b>SSH SSL/TLS</b> — choisis l'action :", kb={"inline_keyboard": [
+                [{"text": "🔒 Verrouiller", "callback_data": "tls:lock"},
+                 {"text": "🔓 Déverrouiller", "callback_data": "tls:unlock"}],
+                [{"text": "⬅️ Retour", "callback_data": "tls:menu"}]]})
+            return
         if action in ("create", "trial") and not tls_active():
             send(chat, "⚠️ Active SSH SSL/TLS depuis le menu VPS (option 15) avant de créer un compte.",
                  kb=tls_kb()); return
@@ -642,9 +707,8 @@ def handle_callback(chat, data):
             n, pw = rand_name(), rand_pass()
             out = cli("create", n, pw, "1", "1", "0")
             if out.startswith("OK"):
-                box, key = split_dns_key("\n".join(out.splitlines()[1:]))
-                send(chat, "✅ <b>Test SSH SSL/TLS 24h</b>\n<pre>%s</pre>%s\n\n%s" %
-                     (esc(box), dns_key_line(key), tls_info()), kb=tls_kb())
+                send(chat, "✅ <b>Test SSH SSL/TLS 24h</b>\n<pre>%s</pre>" %
+                     esc(tls_account_card(n, password=pw)), kb=tls_kb())
             else:
                 send(chat, "❌ Création refusée : %s" % esc(out), kb=tls_kb())
             return
@@ -844,8 +908,8 @@ def handle_text(chat, text):
             send(chat, "Indique un nom de compte.", kb=tls_kb()); return
         result = cli("info", parts[0])
         if result.startswith("OK"):
-            send(chat, "👤 <b>Compte SSH SSL/TLS</b>\n<pre>%s</pre>\n\n%s" %
-                 (esc("\n".join(result.splitlines()[1:])), tls_info()), kb=tls_kb())
+            send(chat, "👤 <b>Compte SSH SSL/TLS</b>\n<pre>%s</pre>" %
+                 esc(tls_account_card(parts[0])), kb=tls_kb())
         else:
             send(chat, "❌ Compte introuvable : %s" % esc(result), kb=tls_kb())
         return
@@ -864,11 +928,13 @@ def handle_text(chat, text):
             # La fiche est reprise telle quelle du panel : même présentation
             # dans le bot et dans le terminal. esc() protège les caractères
             # spéciaux d'un mot de passe (<, >, &) qui casseraient l'affichage.
-            box, key = split_dns_key("\n".join(r.splitlines()[1:]))
-            details = ("\n\n" + tls_info()) if st.get("tls") else ""
-            send(chat, "\u2705 <b>Compte SSH cr\u00e9\u00e9</b>\n<pre>%s</pre>%s%s"
-                 % (esc(box), dns_key_line(key), details),
-                 kb=tls_kb() if st.get("tls") else None)
+            if st.get("tls"):
+                send(chat, "✅ <b>Compte SSH SSL/TLS créé</b>\n<pre>%s</pre>" %
+                     esc(tls_account_card(parts[0], password=parts[1])), kb=tls_kb())
+            else:
+                box, key = split_dns_key("\n".join(r.splitlines()[1:]))
+                send(chat, "\u2705 <b>Compte SSH cr\u00e9\u00e9</b>\n<pre>%s</pre>%s"
+                     % (esc(box), dns_key_line(key)))
         else:
             send(chat, "\u274C %s" % r)
     elif a == "renewdo":

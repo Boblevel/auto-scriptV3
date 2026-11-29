@@ -13,30 +13,61 @@ header(){
   proto_dash ssh ssh ssh_bundle
   bot
 }
-connection_info(){
-  local domain port
-  domain=$(cat /etc/nvpanel/domain 2>/dev/null)
-  port=$(cat "$PORT_FILE" 2>/dev/null)
-  printf '   %bHôte / SNI :%b %s\n' "$CYN" "$NC" "${domain:-(domaine absent)}"
-  printf '   %bPort TLS   :%b %s\n' "$CYN" "$NC" "${port:-(non configuré)}"
-  printf '   %bClient     :%b HTTP Injector → SSL/TLS → SSH → TLS/SSL (stunnel)\n' "$CYN" "$NC"
-  printf '   %bComptes    :%b comptes SSH du panel (partagés)\n' "$CYN" "$NC"
-  printf '   %bNote       :%b Stunnel masque les IP originales au SSH ; limites par appareil non fiables.\n' "$YLW" "$NC"
-  printf '   %bSNI        :%b domaine couvert par le certificat du VPS\n' "$CYN" "$NC"
-  if systemctl is-active --quiet "$SERVICE"; then
-    printf '   %bService    : actif%b\n' "$GRN" "$NC"
+# Fiche dédiée à Stunnel : comptes SSH existants, sans duplication ni
+# modification des bases (SSH, SlowDNS et UDP restent inchangés).
+tls_account_card(){
+  local user="$1" row saved_user pass created exp lim quota bandwidth domain port state
+  [[ "$user" =~ ^[a-z_][a-z0-9_-]{0,31}$ ]] || return 1
+  row=$(awk -F'|' -v u="$user" '$1==u {print; exit}' /etc/nvpanel/db/ssh_meta 2>/dev/null)
+  saved_user=''; pass='(inconnu)'; created='-'; exp=''
+  if [ -n "$row" ]; then
+    IFS='|' read -r saved_user pass created exp <<< "$row"
+  fi
+  [ -n "$pass" ] || pass='(inconnu)'
+  [ -n "$created" ] || created='-'
+  # La date dans la DB principale reste la référence lors des renouvellements.
+  local db_exp
+  db_exp=$(awk -v u="$user" '$1=="###" && $2==u {print $3; exit}' /etc/nvpanel/db/ssh 2>/dev/null)
+  [ -z "$db_exp" ] || exp="$db_exp"
+  lim=$(awk -v u="$user" '$1==u {print $2; exit}' /etc/nvpanel/db/limit 2>/dev/null)
+  [[ "$lim" =~ ^[0-9]+$ ]] || lim=0
+  [ "$lim" -gt 0 ] || lim='illimité'
+  quota=$(awk -v u="$user" '$1==u {print $2; exit}' /etc/nvpanel/db/quota 2>/dev/null)
+  if [[ "$quota" =~ ^[0-9]+$ ]] && [ "$quota" -gt 0 ]; then
+    bandwidth=$(awk -v b="$quota" 'BEGIN {printf "%.0f Go", b/1073741824}')
   else
-    printf '   %bService    : inactif / non installé%b\n' "$YLW" "$NC"
+    bandwidth='illimitée'
   fi
-  if [[ "$port" =~ ^[0-9]+$ ]] && systemctl is-active --quiet "$SERVICE"; then
-    local n
-    n=$(ss -Htn state established "( sport = :$port )" 2>/dev/null | wc -l)
-    printf '   %bSessions TLS :%b %s (sockets, non utilisateurs uniques)\n' "$CYN" "$NC" "$n"
-  fi
+  domain=$(cat /etc/nvpanel/domain 2>/dev/null); domain=${domain:-'(domaine absent)'}
+  port=$(cat "$PORT_FILE" 2>/dev/null); port=${port:-'(non configuré)'}
+  state=$($CLI list 2>/dev/null | awk -F'|' -v u="$user" '$1==u {print $5; exit}')
+  state=${state:-inconnu}
+
+  cat <<EOF
+█║║▌║▌𝗔𝗖𝗖𝗢𝗨𝗡𝗧 𝗦𝗦𝗛-𝗨𝗗𝗣║▌║▌║█
+==================================
+👤  𝐔𝐬𝐞𝐫𝐧𝐚𝐦𝐞 : $user
+🔑  𝐏𝐚𝐬𝐬𝐰𝐨𝐫𝐝 : $pass
+📱  𝐀𝐩𝐩𝐚𝐫𝐞𝐢𝐥𝐬 : $lim
+⚡  𝐁𝐚𝐧𝐝𝐰𝐢𝐝𝐭𝐡 : $bandwidth
+📅  𝐂𝐫𝐞𝐚𝐭𝐞𝐝  : $(_fmtd "$created")
+⏳  𝐄𝐱𝐩𝐢𝐫𝐞𝐝  : $(_fmtd "$exp")
+==================================
+Hôte / SNI : $domain
+Port TLS   : $port
+Client     : TLS/SSL (stunnel)
+Payload    : aucun (non requis en SSH sur TLS direct)
+==================================
+EOF
+  case "$state" in
+    *expir*|*verrou*|*verr*) printf '%bÉtat : %s%b\n' "$RED" "$state" "$NC" ;;
+    inconnu) printf '%bÉtat : %s%b\n' "$YLW" "$state" "$NC" ;;
+    *) printf '%bÉtat : %s%b\n' "$GRN" "$state" "$NC" ;;
+  esac
 }
 validate_ready(){
   if ! systemctl is-active --quiet "$SERVICE"; then
-    warn 'SSH TLS inactif. Active le service depuis ce menu (option 9).'
+    warn 'SSH TLS inactif : vérifier l’activation automatique et le journal du service.'
     pause
     return 1
   fi
@@ -48,21 +79,29 @@ accounts(){
   printf '   %b%-16s %-12s %-10s %s%b\n' "$WHT" 'COMPTE' 'EXPIRE' 'ÉTAT' 'LIMITES' "$NC"
   while IFS='|' read -r u exp max quota state; do
     [ -n "$u" ] || continue
-    printf '   %-16.16s %-12.12s %-10.10s %s appareil(s)\n' "$u" "$(_fmtd "$exp")" "$state" "${max:-0}"
+    case "$state" in
+      *expir*|*verrou*|*verr*) printf '   %-16.16s %-12.12s %b%-10.10s%b %s appareil(s)\n' "$u" "$(_fmtd "$exp")" "$RED" "$state" "$NC" "${max:-0}" ;;
+      *) printf '   %-16.16s %-12.12s %b%-10.10s%b %s appareil(s)\n' "$u" "$(_fmtd "$exp")" "$GRN" "$state" "$NC" "${max:-0}" ;;
+    esac
   done <<< "$rows"
   return 0
 }
 pick(){
   local n=0 a u exp max quota state
   PICK=''
-  mapfile -t _USERS < <($CLI list 2>/dev/null | awk -F'|' 'NF>1{print $1}')
+  mapfile -t _USERS < <($CLI list 2>/dev/null | awk -F'|' 'NF>1{print $1"|"$5}')
   [ "${#_USERS[@]}" -gt 0 ] || { warn 'Aucun compte SSH.'; return 1; }
-  for u in "${_USERS[@]}"; do
-    n=$((n+1)); printf '   %2d) %s\n' "$n" "$u"
+  local item status
+  for item in "${_USERS[@]}"; do
+    n=$((n+1)); u=${item%%|*}; status=${item#*|}
+    case "$status" in
+      *expir*|*verrou*|*verr*) printf '   %2d) %s  %b%s%b\n' "$n" "$u" "$RED" "$status" "$NC" ;;
+      *) printf '   %2d) %s  %b%s%b\n' "$n" "$u" "$GRN" "$status" "$NC" ;;
+    esac
   done
   ask '   Numéro (0 = annuler) : ' a || return 1
   [[ "$a" =~ ^[0-9]+$ ]] && [ "$a" -ge 1 ] && [ "$a" -le "$n" ] || return 1
-  PICK=${_USERS[$((a-1))]}
+  PICK=${_USERS[$((a-1))]%%|*}
 }
 create_account(){
   local user pass days lim gb result
@@ -80,8 +119,7 @@ create_account(){
   result=$($CLI create "$user" "$pass" "${days:-30}" "${lim:-0}" "${gb:-0}" 2>&1)
   if [[ "$result" == OK* ]]; then
     ok 'Compte SSH créé, utilisable via SSH direct, SlowDNS et SSH SSL/TLS.'
-    printf '%s\n' "$result" | tail -n +2
-    connection_info
+    tls_account_card "$user"
   else err "Création refusée : $(printf '%s' "$result" | head -1)"; fi
   pause
 }
@@ -90,8 +128,7 @@ view_account(){
   local result
   result=$($CLI info "$PICK" 2>&1)
   if [[ "$result" == OK* ]]; then
-    printf '%s\n' "$result" | tail -n +2
-    connection_info
+    tls_account_card "$PICK"
   else err "$result"; fi
   pause
 }
@@ -103,10 +140,18 @@ renew_account(){
   [[ "$result" == OK* ]] && ok "$PICK prolongé : $result" || err "$result"
   pause
 }
-set_lock(){
-  local method=$1 result
+manage_lock(){
+  local action result
   pick || { pause; return; }
-  result=$($CLI "$method" "$PICK" 2>&1)
+  printf '   1) Verrouiller %s\n   2) Déverrouiller %s\n' "$PICK" "$PICK"
+  ask '   Choix (0 = annuler) : ' action || return
+  case "$action" in
+    1) action=lock ;;
+    2) action=unlock ;;
+    0) return ;;
+    *) warn 'Choix invalide.'; pause; return ;;
+  esac
+  result=$($CLI "$action" "$PICK" 2>&1)
   [[ "$result" == OK* ]] && ok "$PICK : $result" || err "$result"
   pause
 }
@@ -120,53 +165,24 @@ delete_account(){
   [[ "$result" == OK* ]] && ok "Compte $PICK supprimé." || err "$result"
   pause
 }
-blocked_accounts(){
-  local rows
-  rows=$($CLI list 2>/dev/null | awk -F'|' '$5 ~ /expir|verrou|verr/ {print $1" | "$2" | "$5}')
-  if [ -z "$rows" ]; then ok 'Aucun compte bloqué.'; else printf '   %s\n' "$rows"; fi
-  pause
-}
-activate(){
-  if ! [ -x /usr/local/bin/install-ssh-tls ]; then
-    err 'Installateur SSH SSL/TLS absent. Mets à jour le panel.'
-  else
-    /usr/local/bin/install-ssh-tls interactive || warn 'Activation non effectuée. Configuration SSH existante préservée.'
-  fi
-  pause
-}
-stop_tls(){
-  local c
-  warn 'Arrête uniquement le tunnel TLS. Les comptes SSH et les autres services restent actifs.'
-  ask 'Confirmer (o/n) : ' c || return
-  confirm "$c" || return
-  if systemctl stop "$SERVICE" 2>/dev/null; then ok 'Tunnel TLS arrêté.'
-  else err 'Impossible d’arrêter le tunnel TLS.'; fi
-  pause
-}
 while true; do
   header
-  connection_info
   menu_box_top
   compact_menu_entry '1' '➕' 'Créer un compte SSH SSL/TLS'
   compact_menu_entry '2' '📋' 'Lister les comptes (SSH partagés)'
   compact_menu_entry '3' '🔍' 'Revoir un compte / identifiants'
   compact_menu_entry '4' '♻️' 'Prolonger un compte'
-  compact_menu_entry '5' '🔒' 'Verrouiller un compte'
-  compact_menu_entry '6' '🔓' 'Déverrouiller un compte'
+  compact_menu_entry '5' '🔐' 'Verrouiller / Déverrouiller'
   compact_menu_entry '7' '🗑️' 'Supprimer un compte'
   compact_menu_entry '8' '🎁' 'Compte test 24 h'
-  compact_menu_entry '9' '🔐' 'Installer / reconfigurer TLS'
-  compact_menu_entry '10' '⏹️' 'Arrêter uniquement le tunnel TLS'
-  compact_menu_entry '11' '🚫' 'Voir les comptes bloqués'
   compact_menu_entry '0' '⬅️' 'Retour'
   menu_box_bot
   ask 'Choix : ' choice || break
   case "$choice" in
     1) header; validate_ready && create_account ;; 2) header; accounts; pause ;;
     3) header; view_account ;; 4) header; renew_account ;;
-    5) header; set_lock lock ;; 6) header; set_lock unlock ;;
+    5) header; manage_lock ;;
     7) header; delete_account ;; 8) header; validate_ready && create_account trial ;;
-    9) header; activate ;; 10) header; stop_tls ;; 11) header; blocked_accounts ;;
     0) break ;; *) warn 'Option invalide.'; sleep 1 ;;
   esac
 done
