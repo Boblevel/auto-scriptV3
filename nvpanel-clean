@@ -101,17 +101,10 @@ if [ -f "$WGDB" ] && [ -f "$WGCONF" ] && command -v flock >/dev/null 2>&1; then
       if [ "$exp" \< "$today" ] || [ "$exp" = "$today" ]; then
         had_runtime=0
         wg show wg0 peers 2>/dev/null | grep -Fxq "$pub" && had_runtime=1
-        tmp=$(mktemp /etc/wireguard/.wg0.conf.XXXXXX) || continue
-        backup=$(mktemp /etc/wireguard/.wg0.conf.backup.XXXXXX) || { rm -f "$tmp"; continue; }
-        cp -a "$WGCONF" "$backup" 2>/dev/null || { rm -f "$tmp" "$backup"; continue; }
-        awk -v n="$name" '
-          function flush(){ if (buf!="" && !drop) printf "%s",buf; buf=""; drop=0 }
-          /^\[Peer\]$/ { flush(); peer=1; buf=$0 ORS; next }
-          { if (peer) { buf=buf $0 ORS; if ($0=="# " n) drop=1 } else print }
-          END { flush() }
-        ' "$WGCONF" > "$tmp" || { rm -f "$tmp" "$backup"; continue; }
-        chmod 600 "$tmp" 2>/dev/null
-        mv "$tmp" "$WGCONF" || { rm -f "$tmp" "$backup"; continue; }
+        backup=$(mktemp /etc/wireguard/.wg0.conf.backup.XXXXXX) || continue
+        cp -a "$WGCONF" "$backup" 2>/dev/null || { rm -f "$backup"; continue; }
+        /usr/local/bin/nvpanel-service-repair wg-remove "$name" \
+          || { rm -f "$backup"; log_lock_result wireguard "$name" FAIL; continue; }
         if [ "$had_runtime" = 1 ] && ! wg set wg0 peer "$pub" remove >/dev/null 2>&1; then
           mv "$backup" "$WGCONF" 2>/dev/null || rm -f "$backup"
           continue

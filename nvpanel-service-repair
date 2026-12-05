@@ -1,0 +1,182 @@
+#!/bin/bash
+# Targeted service maintenance. Never operates on wg1 or wgcluster.
+umask 077
+[ "$EUID" -eq 0 ] || { echo 'Root required' >&2; exit 1; }
+fail2ban_fix() (
+  exec 8>/run/nvpanel-fail2ban.lock
+  flock -w 20 8 || exit 1
+  command -v fail2ban-client >/dev/null || { echo 'Fail2ban absent'; exit 1; }
+  if systemctl is-active --quiet fail2ban && fail2ban-client status sshd >/dev/null 2>&1; then
+    echo 'FAIL2BAN SSHD OK'; exit 0
+  fi
+  local conf=/etc/fail2ban/jail.d/99-nvpanel-sshd.local tmp changed=0 backup='' was_active=0
+  systemctl is-active --quiet fail2ban && was_active=1
+  if ! fail2ban-client -t >/dev/null 2>&1; then
+    # Do not override a working file-based configuration or unrelated jail errors.
+    [ ! -f /var/log/auth.log ] && [ ! -f /var/log/secure ] || { fail2ban-client -t; exit 1; }
+    fail2ban-client -t 2>&1 | grep -Fq 'Have not found any log file for sshd jail' || { fail2ban-client -t; exit 1; }
+    /usr/bin/python3 -c 'from systemd import journal' >/dev/null 2>&1 || {
+      DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=120 install -y python3-systemd || exit 1;
+    }
+    journalctl -n 1 --no-pager >/dev/null 2>&1 || exit 1
+    [ -d /etc/fail2ban/jail.d ] || exit 1
+    if [ -e "$conf" ]; then
+      grep -qxF '# Managed by nvpanel: SSH journal backend' "$conf" || { echo "Custom file retained: $conf"; exit 1; }
+      backup=$(mktemp /etc/fail2ban/.nvpanel-sshd-backup.XXXXXX) || exit 1
+      cp -p "$conf" "$backup" || exit 1
+    fi
+    tmp=$(mktemp /etc/fail2ban/jail.d/.nvpanel-sshd.XXXXXX) || exit 1
+    printf '# Managed by nvpanel: SSH journal backend\n[sshd]\nbackend = systemd\n' > "$tmp" && chmod 644 "$tmp" && mv "$tmp" "$conf" || { rm -f "$tmp"; exit 1; }
+    changed=1
+  fi
+  if fail2ban-client -t && systemctl start fail2ban; then
+    for _ in 1 2 3 4 5; do
+      if systemctl is-active --quiet fail2ban && fail2ban-client status sshd; then
+        [ -z "$backup" ] || rm -f "$backup"
+        echo 'FAIL2BAN SSHD OK'; exit 0
+      fi
+      sleep 1
+    done
+  fi
+  if [ "$was_active" = 0 ] && systemctl is-active --quiet fail2ban; then
+    systemctl stop fail2ban || exit 1
+  fi
+  if [ "$changed" = 1 ]; then
+    if [ -n "$backup" ]; then mv "$backup" "$conf"; else rm -f "$conf"; fi
+  fi
+  echo 'Fail2ban repair failed; configuration restored if changed' >&2
+  exit 1
+)
+case "${1:-}" in
+  fail2ban) fail2ban_fix ;;
+  wg-check|wg-add|wg-remove|wg-empty)
+    # Caller must hold nvpanel-wg.lock for add/remove; wg-empty takes it itself.
+    if [ "$1" = wg-empty ]; then
+      exec 8>/run/nvpanel-wg.lock; flock -w 20 8 || exit 1
+      if ip link show dev wg0 >/dev/null 2>&1 || systemctl is-active --quiet wg-quick@wg0; then
+        echo 'wg0 active: no repair performed' >&2; exit 1
+      fi
+    fi
+    python3 - "$@" <<'PY'
+import base64, binascii, ipaddress, os, re, shutil, sys, tempfile
+from pathlib import Path
+path = Path('/etc/wireguard/wg0.conf')
+db = Path('/etc/nvpanel/db/wireguard')
+
+def valid_key(value):
+    try:
+        raw = base64.b64decode(value, validate=True)
+        return len(raw) == 32 and any(raw) and base64.b64encode(raw).decode() == value
+    except (ValueError, binascii.Error):
+        return False
+
+def sections(text):
+    blocks = [['', []]]
+    for line in text.splitlines(keepends=True):
+        match = re.fullmatch(r'\s*\[([^]]+)\]\s*(?:#.*)?', line.rstrip('\r\n'))
+        if match:
+            blocks.append([match[1].strip(), [line]])
+        else:
+            blocks[-1][1].append(line)
+    return blocks
+
+def values(block, field):
+    out = []
+    for line in block[1][1:]:
+        part = line.split('#', 1)[0].strip()
+        if '=' in part:
+            k, v = part.split('=', 1)
+            if k.strip() == field:
+                out.append(v.strip())
+    return out
+
+def validate(blocks):
+    if sum(b[0] == 'Interface' for b in blocks) != 1 or any(b[0] not in ('', 'Interface', 'Peer') for b in blocks):
+        raise ValueError('unexpected WireGuard sections')
+    interface = next(b for b in blocks if b[0] == 'Interface')
+    if len(values(interface, 'PrivateKey')) != 1 or not valid_key(values(interface, 'PrivateKey')[0]):
+        raise ValueError('invalid interface key')
+    seen = set()
+    for b in blocks:
+        if b[0] != 'Peer':
+            continue
+        keys = values(b, 'PublicKey')
+        if len(keys) != 1 or not valid_key(keys[0]) or keys[0] in seen:
+            raise ValueError('missing, invalid or duplicate peer key')
+        seen.add(keys[0])
+
+def write(blocks):
+    validate(blocks)
+    data = ''.join(''.join(b[1]) for b in blocks)
+    fd, tmp = tempfile.mkstemp(prefix='.wg0.conf.', dir=path.parent)
+    try:
+        with os.fdopen(fd, 'w', newline='') as f:
+            f.write(data); f.flush(); os.fsync(f.fileno())
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp): os.unlink(tmp)
+
+def main():
+    action = sys.argv[1]
+    if path.is_symlink() or not path.is_file():
+        raise ValueError('wg0 configuration absent or symlink')
+    with path.open(newline='') as f:
+        blocks = sections(f.read())
+    if action == 'wg-empty':
+        # Only an unambiguously empty section on an unused panel interface.
+        interface = next((b for b in blocks if b[0] == 'Interface'), None)
+        if not interface or values(interface, 'Address') != ['10.66.66.1/24'] or values(interface, 'ListenPort') != ['51820']:
+            raise ValueError('not the expected panel interface')
+        if not db.is_file() or any(l.strip() for l in db.read_text().splitlines() if not (l.strip().startswith('#') and not l.strip().startswith('###'))):
+            raise ValueError('client database not empty or absent')
+        if any(Path('/etc/nvpanel/wg').glob('*.conf')):
+            raise ValueError('client configurations exist')
+        peers = [b for b in blocks if b[0] == 'Peer']
+        if not peers:
+            validate(blocks); print('WG0 VALID; no changes'); return
+        if any(any(l.split('#', 1)[0].strip() and not re.fullmatch(r'(?:PublicKey|AllowedIPs)\s*=\s*', l.split('#', 1)[0].strip()) for l in b[1][1:]) for b in peers):
+            raise ValueError('peer contains fields; manual recovery required')
+        result = [b for b in blocks if b[0] != 'Peer']
+        validate(result)
+        backup = Path(tempfile.mkdtemp(prefix='nvpanel-wg0-', dir='/root')) / 'wg0.conf'
+        shutil.copy2(path, backup); os.chmod(backup, 0o600)
+        write(result); print('WG0 EMPTY PEERS REPAIRED; backup:', backup); return
+    validate(blocks)
+    if action == 'wg-check':
+        print('WG0 KEYS OK'); return
+    name = sys.argv[2]
+    if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_-]{0,63}', name):
+        raise ValueError('invalid client name')
+    matches = [b for b in blocks if b[0] == 'Peer' and any(l.rstrip('\r\n') == '# ' + name for l in b[1][1:])]
+    if len(matches) > 1:
+        raise ValueError('ambiguous client name')
+    if action == 'wg-remove':
+        if matches: write([b for b in blocks if b is not matches[0]])
+        return
+    key, ip = sys.argv[3:5]
+    addr = ipaddress.IPv4Address(ip)
+    if not valid_key(key) or addr not in ipaddress.IPv4Network('10.66.66.0/24') or addr.packed[-1] not in range(2,255):
+        raise ValueError('invalid client key or address')
+    if matches:
+        if values(matches[0], 'PublicKey') != [key] or values(matches[0], 'AllowedIPs') != [ip + '/32']:
+            raise ValueError('existing peer differs')
+        return
+    if any(b[0] == 'Peer' and ip + '/32' in values(b, 'AllowedIPs') for b in blocks):
+        raise ValueError('duplicate client address')
+    blocks.append(['Peer', ['\n[Peer]\n', '# ' + name + '\n', 'PublicKey = ' + key + '\n', 'AllowedIPs = ' + ip + '/32\n']])
+    write(blocks)
+try:
+    main()
+except (OSError, ValueError, IndexError) as exc:
+    # Never print a key or arbitrary configuration content in the diagnostic.
+    print('WG0 operation refused:', type(exc).__name__, file=sys.stderr)
+    if isinstance(exc, ValueError) and exc.args and isinstance(exc.args[0], str) and not exc.args[0].startswith(('Expected ', 'At least ', 'Only ')):
+        # Internal error messages only; ipaddress exceptions may include input.
+        if exc.args[0] in ('peer contains fields; manual recovery required','client configurations exist','client database not empty or absent','not the expected panel interface','missing, invalid or duplicate peer key'):
+            print(exc.args[0], file=sys.stderr)
+    sys.exit(1)
+PY
+    ;;
+  *) echo 'Usage: nvpanel-service-repair fail2ban|wg-check|wg-empty|wg-add|wg-remove' >&2; exit 2 ;;
+esac

@@ -255,6 +255,7 @@ fetch(){
   if [ "$done" != 1 ]; then rm -f "$tmp"; FAILED="$FAILED $1"; fi
 }
 for pair in \
+  "nvpanel-service-repair:/usr/local/bin/nvpanel-service-repair" \
   "ui.sh:/etc/nvpanel/lib/ui.sh" "menu:/usr/local/bin/menu" "menu-ssh:/usr/local/bin/menu-ssh" \
   "menu-xray:/usr/local/bin/menu-xray" "menu-ss:/usr/local/bin/menu-ss" "menu-wg:/usr/local/bin/menu-wg" \
   "menu-ssh-tls:/usr/local/bin/menu-ssh-tls" "install-ssh-tls:/usr/local/bin/install-ssh-tls" \
@@ -279,6 +280,9 @@ ln -sf /usr/local/bin/menu /usr/local/bin/dgh 2>/dev/null
 ln -sf /usr/local/bin/menu-uninstall /usr/local/bin/uninstall 2>/dev/null
 
 fill 62 "Configuration des services…"
+if ! /usr/local/bin/nvpanel-service-repair fail2ban >>"$INSTALL_LOG" 2>&1; then
+  printf '\n  Attention : Fail2ban non opérationnel (voir %s).\n' "$INSTALL_LOG"
+fi
 ( crontab -l 2>/dev/null | grep -v nvpanel-clean; echo "*/10 * * * * /usr/local/bin/nvpanel-clean" ) | crontab - 2>/dev/null \
   || die "Installation de la tâche de nettoyage automatique échouée."
 cat > /etc/systemd/system/nvpanel-limit.service <<EOF

@@ -115,6 +115,7 @@ _STAGE=$(mktemp -d /tmp/nvpanel-update.XXXXXX) \
 trap 'rm -rf "$_STAGE" 2>/dev/null' EXIT
 
 _COMPONENTS=(
+  "nvpanel-service-repair:/usr/local/bin/nvpanel-service-repair"
   "ui.sh:/etc/nvpanel/lib/ui.sh" "menu:/usr/local/bin/menu" "menu-ssh:/usr/local/bin/menu-ssh"
   "menu-xray:/usr/local/bin/menu-xray" "menu-ss:/usr/local/bin/menu-ss" "menu-wg:/usr/local/bin/menu-wg"
   "menu-ssh-tls:/usr/local/bin/menu-ssh-tls" "install-ssh-tls:/usr/local/bin/install-ssh-tls"
@@ -185,7 +186,7 @@ done
 for ((_i=0; _i<_TOTAL_FILES; _i++)); do
   _name="${_COMPONENTS[$_i]%%:*}"
   case "$_name" in
-    menu-ssh-tls|install-ssh-tls)
+    menu-ssh-tls|install-ssh-tls|nvpanel-service-repair|menu-wg|nvpanel-clean|nvpanel-hysteria|install-hysteria|install-tls)
       if [ "$(cat "$_STAGE/$_i.status" 2>/dev/null)" != ok ] \
          || ! _tls_source_valid "$_STAGE/$_i.data"; then
         if _tls_download_verified "$_name" "$_STAGE/$_i.data"; then
@@ -251,6 +252,19 @@ ln -sf /usr/local/bin/menu-uninstall /usr/local/bin/uninstall 2>/dev/null
 progress_to 80 "Mise à jour des services"
 systemctl daemon-reload >/dev/null 2>&1
 CONFIG_FAILED=""
+# Repair only the affected security service; leave deliberately stopped services alone.
+if systemctl is-failed --quiet fail2ban; then
+  /usr/local/bin/nvpanel-service-repair fail2ban >>/var/log/rhaff-install.log 2>&1 \
+    || CONFIG_FAILED="$CONFIG_FAILED Fail2ban"
+fi
+if [ -f /etc/hysteria/config.yaml ] && systemctl cat hysteria-server >/dev/null 2>&1; then
+  /usr/local/bin/nvpanel-hysteria tls-setup >>/var/log/rhaff-install.log 2>&1 \
+    || CONFIG_FAILED="$CONFIG_FAILED Hysteria-TLS"
+fi
+if [ -f /etc/letsencrypt/renewal-hooks/deploy/nvpanel-reload ]; then
+  /usr/local/bin/install-tls repair-hook >>/var/log/rhaff-install.log 2>&1 \
+    || CONFIG_FAILED="$CONFIG_FAILED hook-TLS"
+fi
 # Réparer aussi une installation où le paquet Dropbear serait absent.
 command -v dropbear >/dev/null 2>&1 \
   || apt-get -o Acquire::Retries=3 -o DPkg::Lock::Timeout=120 install -y dropbear >>/var/log/rhaff-install.log 2>&1

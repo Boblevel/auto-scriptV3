@@ -52,15 +52,9 @@ systemctl cat hysteria-server >/dev/null 2>&1 \
 id hysteria >/dev/null 2>&1 \
   || { err "L'utilisateur système Hysteria2 n'a pas été créé."; exit 1; }
 
-# Hysteria tourne sous un utilisateur dédié (pas root) : sans ceci, il ne
-# peut pas lire le certificat Let's Encrypt (dossier root-only par défaut).
-# Les ACL par défaut (-d) garantissent que ça survit aux renouvellements
-# automatiques du certificat dans 90 jours.
-apt-get install -y acl >/dev/null 2>&1 || { err "Installation du support ACL échouée."; exit 1; }
-command -v setfacl >/dev/null 2>&1 || { err "Commande setfacl introuvable."; exit 1; }
-setfacl -R -m u:hysteria:rX /etc/letsencrypt/live/ /etc/letsencrypt/archive/ 2>/dev/null \
-  && find /etc/letsencrypt/live/ /etc/letsencrypt/archive/ -type d \
-       -exec setfacl -m d:u:hysteria:rX {} + 2>/dev/null \
+# Access limited to the current TLS lineage; reapplied at every service start.
+[ -x /usr/local/bin/nvpanel-hysteria ] \
+  && /usr/local/bin/nvpanel-hysteria tls-setup \
   || { err "Accès du service Hysteria au certificat TLS impossible."; exit 1; }
 
 mkdir -p /etc/nvpanel/db /etc/hysteria
@@ -101,18 +95,9 @@ chown root:"$_hy_group" /etc/hysteria /etc/hysteria/config.yaml 2>/dev/null \
   && chmod 640 /etc/hysteria/config.yaml \
   || { err "Droits de lecture de la configuration Hysteria2 impossibles."; exit 1; }
 
-systemctl enable hysteria-server >/dev/null 2>&1 \
-  || { err "Activation du service Hysteria2 impossible."; exit 1; }
-
-# Hysteria refuse de démarrer avec un auth.userpass vide (aucun compte) :
-# on ne force le démarrage que s'il existe déjà au moins un compte.
+# Only an unexpired, unlocked account requires the service to be active.
 HAS_ACCOUNT=0
-grep -q '^### ' /etc/nvpanel/db/hysteria 2>/dev/null && HAS_ACCOUNT=1
-
-if [ "$HAS_ACCOUNT" = 1 ]; then
-  systemctl restart hysteria-server >/dev/null 2>&1
-  sleep 2
-fi
+awk -v d="$(date +%F)" '/^### / && $5!="L" && $4>d{f=1} END{exit !f}' /etc/nvpanel/db/hysteria && HAS_ACCOUNT=1
 
 _fw_ok=1
 command -v iptables >/dev/null 2>&1 || _fw_ok=0

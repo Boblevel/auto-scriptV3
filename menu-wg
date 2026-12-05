@@ -27,23 +27,12 @@ with_wg_lock(){
   )
 }
 
-wg_remove_conf_peer(){ # nom exact, sans interprétation regex
-  local tmp
-  tmp=$(mktemp /etc/wireguard/.wg0.conf.XXXXXX) || return 1
-  awk -v n="$1" '
-    function flush(){ if (buf!="" && !drop) printf "%s",buf; buf=""; drop=0 }
-    /^\[Peer\]$/ { flush(); peer=1; buf=$0 ORS; next }
-    { if (peer) { buf=buf $0 ORS; if ($0=="# " n) drop=1 } else print }
-    END { flush() }
-  ' "$WGCONF" > "$tmp" || { rm -f "$tmp"; return 1; }
-  chmod 600 "$tmp" 2>/dev/null
-  mv "$tmp" "$WGCONF"
+wg_remove_conf_peer(){
+  /usr/local/bin/nvpanel-service-repair wg-remove "$1"
 }
 
-wg_add_conf_peer(){ # nom clé_publique IP
-  awk -v n="$1" '$0=="# " n{f=1} END{exit f?0:1}' "$WGCONF" 2>/dev/null && return 0
-  printf '\n[Peer]\n# %s\nPublicKey = %s\nAllowedIPs = %s/32\n' "$1" "$2" "$3" >> "$WGCONF"
-  chmod 600 "$WGCONF" 2>/dev/null
+wg_add_conf_peer(){
+  /usr/local/bin/nvpanel-service-repair wg-add "$1" "$2" "$3"
 }
 
 wg_db_delete(){
@@ -96,6 +85,8 @@ EOF
   sysctl -p >/dev/null 2>&1
   [ "$(sysctl -n net.ipv4.ip_forward 2>/dev/null)" = 1 ] \
     || { err "Le noyau de ce VPS refuse le routage IPv4 requis par WireGuard."; pause; return 1; }
+  /usr/local/bin/nvpanel-service-repair wg-check \
+    || { err "Configuration WireGuard invalide : aucun redémarrage."; pause; return 1; }
   systemctl enable wg-quick@wg0 >/dev/null 2>&1
   systemctl restart wg-quick@wg0 >/dev/null 2>&1 \
     && systemctl is-active --quiet wg-quick@wg0 \
@@ -119,6 +110,8 @@ ensure_wg() {
     ask " WireGuard n'est pas installé. L'installer ? (o/n) : " r
     confirm "$r" && install_wg || return 1
   elif ! systemctl is-active --quiet wg-quick@wg0 2>/dev/null; then
+    /usr/local/bin/nvpanel-service-repair wg-check \
+      || { err "Configuration WireGuard invalide : aucun redémarrage."; pause; return 1; }
     systemctl restart wg-quick@wg0 >/dev/null 2>&1 || { err "WireGuard est installé mais ne démarre pas (journalctl -u wg-quick@wg0)."; pause; return 1; }
   fi
   if [ ! -s "$NDIR/server.pub" ]; then
@@ -162,14 +155,7 @@ add_peer() {
   ip="$NET.$_octet"; exp=$(date -d "+$days days" +"%Y-%m-%d")
   spub=$(cat "$NDIR/server.pub")
 
-  if ! cat >> "$WGCONF" <<EOF
-
-[Peer]
-# $name
-PublicKey = $ppub
-AllowedIPs = $ip/32
-EOF
-  then
+  if ! wg_add_conf_peer "$name" "$ppub" "$ip"; then
     err "Enregistrement du peer dans wg0.conf échoué."; pause; return
   fi
   chmod 600 "$WGCONF" 2>/dev/null

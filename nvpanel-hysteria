@@ -28,6 +28,57 @@ _valid_password(){
 # partout ailleurs, les comparaisons de tri en dépendent.
 _fmtd(){ [ -n "$1" ] && date -d "$1" +"%d-%m-%Y" 2>/dev/null || printf '%s' "$1"; }
 
+# Grant the service access to its own TLS lineage only. Never make keys public.
+_tls_permissions(){
+  local domain cert user target parent kind
+  [ "$EUID" -eq 0 ] || return 1
+  domain=$(cat /etc/nvpanel/domain 2>/dev/null) || return 1
+  [[ "$domain" =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$ ]] || return 1
+  cert="/etc/letsencrypt/live/$domain"
+  user=$(systemctl show -p User --value hysteria-server) || return 1
+  user=${user:-root}
+  id "$user" >/dev/null 2>&1 || return 1
+  for kind in fullchain privkey; do
+    target=$(readlink -e "$cert/$kind.pem") || return 1
+    [[ "$target" == /etc/letsencrypt/archive/"$domain"/"$kind"[0-9]*.pem ]] || return 1
+    [ -f "$target" ] || return 1
+    if [ "$user" != root ]; then
+      for parent in /etc/letsencrypt /etc/letsencrypt/live "$cert" /etc/letsencrypt/archive "$(dirname "$target")"; do
+        setfacl -m "u:$user:--x" "$parent" || return 1
+      done
+      setfacl -m "u:$user:r--" "$target" || return 1
+    fi
+    runuser -u "$user" -- test -r "$cert/$kind.pem" || return 1
+  done
+}
+
+_tls_setup(){
+  local dir=/etc/systemd/system/hysteria-server.service.d file tmp
+  systemctl cat hysteria-server >/dev/null 2>&1 || return 1
+  command -v setfacl >/dev/null 2>&1 || \
+    DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=120 install -y acl || return 1
+  _tls_permissions || return 1
+  mkdir -p "$dir" || return 1
+  file="$dir/90-nvpanel-tls.conf"
+  if [ -e "$file" ] && ! grep -qxF '# Managed by nvpanel: TLS permissions' "$file"; then
+    echo "Custom drop-in retained: $file" >&2; return 1
+  fi
+  tmp=$(mktemp "$dir/.nvpanel-tls.XXXXXX") || return 1
+  printf '# Managed by nvpanel: TLS permissions\n[Service]\nExecStartPre=+/usr/local/bin/nvpanel-hysteria tls-permissions\n' > "$tmp" \
+    && chmod 644 "$tmp" || { rm -f "$tmp"; return 1; }
+  if cmp -s "$tmp" "$file"; then
+    rm -f "$tmp"; return 0
+  fi
+  mv "$tmp" "$file" || { rm -f "$tmp"; return 1; }
+  systemctl daemon-reload
+}
+
+# ExecStartPre must not take the account lock: _rebuild can hold it during restart.
+case "${1:-}" in
+  tls-permissions) _tls_permissions; exit $? ;;
+  tls-setup) _tls_setup; exit $? ;;
+esac
+
 _conf_permissions(){
   local service_user service_group
   service_user=$(systemctl show -p User --value hysteria-server 2>/dev/null)
@@ -48,6 +99,7 @@ _rebuild(){
     && [ "${#domain}" -le 253 ] || return 1
   cert="/etc/letsencrypt/live/$domain"
   [ -f "$cert/fullchain.pem" ] && [ -f "$cert/privkey.pem" ] || return 1
+  _tls_setup || return 2
   mkdir -p /etc/hysteria
   if [ ! -s "$HAPI_SECRET" ]; then
     umask 077
@@ -86,9 +138,10 @@ _rebuild(){
   #   1 = certificat TLS absent (rien n'a été écrit)
   #   2 = configuration écrite mais service non démarré
   if [ "$active" -eq 0 ]; then
-    systemctl stop hysteria-server >/dev/null 2>&1 || true
+    systemctl disable --now hysteria-server >/dev/null 2>&1 || return 2
     return 0
   fi
+  systemctl enable hysteria-server >/dev/null 2>&1 || return 2
   systemctl restart hysteria-server >/dev/null 2>&1 \
     && systemctl is-active --quiet hysteria-server || return 2
   return 0

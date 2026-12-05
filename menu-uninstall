@@ -149,7 +149,7 @@ systemctl daemon-reload >/dev/null 2>&1
 
 # 7) Binaires, raccourcis et données
 rm -f /usr/local/bin/{menu,acc,dgh,menu-ssh,menu-xray,menu-ss,menu-wg,menu-bot,menu-settings,menu-uninstall,uninstall,update} \
-      /usr/local/bin/{nvpanel-cli,nvpanel-bot,nvpanel-limit,nvpanel-quota,nvpanel-clean,nvpanel-conso,nvpanel-ppp} \
+      /usr/local/bin/{nvpanel-cli,nvpanel-bot,nvpanel-limit,nvpanel-quota,nvpanel-clean,nvpanel-conso,nvpanel-ppp,nvpanel-service-repair} \
       /usr/local/bin/{install-slowdns,install-udp,install-xray,install-tls} \
       /usr/local/bin/{menu-ppp,install-l2tp,install-pptp,install-sstp} \
       /usr/local/bin/{install-hysteria,nvpanel-hysteria}
