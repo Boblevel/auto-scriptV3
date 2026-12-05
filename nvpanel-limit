@@ -68,6 +68,9 @@ sessions_snapshot() {
   # par utilisateur à chaque seconde : /etc/passwd donne directement UID -> nom.
   declare -gA _limit_by_user _uid_to_user _device_seen _device_count _over_first
   _limit_by_user=(); _uid_to_user=(); _device_seen=(); _device_count=(); _over_first=()
+  # Une lecture de /proc par PID et par snapshot, même si ce processus
+  # possède plusieurs sockets. Pas de cache entre deux cycles (PID réutilisable).
+  declare -A _owner_by_pid=()
   declare -A _panel_name=()
   while read -r _mark user _rest; do
     [ "$_mark" = "###" ] && [ -n "$user" ] && _panel_name["$user"]=1
@@ -93,10 +96,18 @@ sessions_snapshot() {
   # sshd correspondant. Les connexions directes restent identifiées par IP.
   while IFS='|' read -r pid ip endpoint; do
     [ -n "$pid" ] && [ -n "$ip" ] || continue
-    owner_uid=""
-    while read -r _k _v _rest; do
-      [ "$_k" = "Uid:" ] && { owner_uid="$_v"; break; }
-    done < "/proc/$pid/status" 2>/dev/null
+    if [[ ${_owner_by_pid[$pid]+present} ]]; then
+      owner_uid="${_owner_by_pid[$pid]}"
+    else
+      owner_uid=""
+      if [ -r "/proc/$pid/status" ]; then
+        while read -r _k _v _rest; do
+          [ "$_k" = "Uid:" ] && { owner_uid="$_v"; break; }
+        done 2>/dev/null < "/proc/$pid/status"
+      fi
+      # Ne pas mémoriser une lecture ratée : le processus peut évoluer.
+      [ -z "$owner_uid" ] || _owner_by_pid["$pid"]="$owner_uid"
+    fi
     [ -n "$owner_uid" ] || continue
     user="${_uid_to_user[$owner_uid]:-}"
     [ -n "$user" ] || continue
@@ -138,9 +149,9 @@ sessions_snapshot() {
   # propre scan de milliers de sockets : nvpanel-limit, déjà actif, fournit la
   # dernière vue réelle (mise à jour chaque seconde).
   tmpcache=$(mktemp /run/.nvpanel-ssh-sessions.XXXXXX) || return 0
-  for key in "${!_device_seen[@]}"; do
-    printf '%s\n' "$key" >> "$tmpcache"
-  done
+  if [ "${#_device_seen[@]}" -gt 0 ]; then
+    printf '%s\n' "${!_device_seen[@]}" > "$tmpcache" || { rm -f "$tmpcache"; return 0; }
+  fi
   chmod 600 "$tmpcache" 2>/dev/null
   mv "$tmpcache" /run/nvpanel-ssh-sessions.cache 2>/dev/null || rm -f "$tmpcache"
 }

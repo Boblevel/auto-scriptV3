@@ -141,6 +141,175 @@ _xapi_ensure(){
   printf '%s\n' "$sig" > "$stamp" 2>/dev/null || true
   return 0
 }
+# RHAFF_PERF_BATCH_V1 : indexer les fichiers une fois par passage au lieu de
+# relancer awk/cut/date pour chaque ligne. Aucun changement des règles de
+# connexion, de dépassement, de verrouillage ni du format des bases.
+_x_batch(){
+  python3 - "$@" <<'PY_BATCH'
+import os, re, subprocess, sys
+from collections import defaultdict
+
+def lines(path):
+    try:
+        with open(path, encoding="utf-8", errors="surrogateescape") as f:
+            return f.read().splitlines()
+    except FileNotFoundError:
+        return []
+
+def number(s, default=0):
+    return int(s) if re.fullmatch(r"[0-9]+", s or "") else default
+
+def records(path):
+    for line in lines(path):
+        fields = line.split()
+        if len(fields) >= 2 and fields[0] == "###":
+            yield fields
+
+def index_db(directory):
+    db = {}
+    for proto, name in (("vmess", "vmess"), ("vless", "vless"),
+                        ("trojan", "trojan"), ("ss", "shadowsocks")):
+        for row in records(os.path.join(directory, name)):
+            db.setdefault((proto, row[1]), row)
+    return db
+
+mode = sys.argv[1]
+if mode == "sample":
+    state, now = sys.argv[2], int(sys.argv[3])
+    old = {}
+    for line in lines(state):
+        row = line.split("|")
+        old.setdefault(row[0], row + [""] * 4)
+    with os.fdopen(3, encoding="utf-8", errors="surrogateescape") as f:
+        for line in f:
+            fields = line.split(None, 1)
+            if len(fields) != 2:
+                continue
+            name, total = fields[0], fields[1].strip()
+            if not re.fullmatch(r"[0-9]+", total):
+                continue
+            row = old.get(name)
+            if row is None:
+                first, last = 0, now
+            else:
+                prev, first, last = (number(x) for x in row[1:4])
+                if int(total) > prev:
+                    first, last = first or now, now
+                elif first and now-last >= 300:
+                    first = 0
+            print(f"{name}|{total}|{first}|{last}")
+elif mode in ("refresh", "guard"):
+    seen, state, directory, cutoff = sys.argv[2:6]
+    cutoff = int(cutoff)
+    db = index_db(directory)
+    protocols = defaultdict(list)
+    for proto, name in db:
+        protocols[name].append(proto)
+    tags = {p+"-in": p for p in ("vmess", "vless", "trojan", "ss")}
+    timestamps = {}
+    old = {}
+    previous = []
+    if mode == "refresh":
+        for line in lines(state):
+            row = line.split("|", 4)
+            if len(row) == 5:
+                previous.append(row)
+                old.setdefault(tuple(row[:3]), row)
+    emitted = set()
+    for line in lines(seen):
+        fields = line.split("|", 3)
+        if len(fields) != 4:
+            continue
+        name, ip, ts, tag = fields
+        if not name or not ip:
+            continue
+        if re.fullmatch(r"[0-9]+", ts):
+            at = int(ts)
+        else:
+            key = ts.split(".", 1)[0]
+            if not key:
+                continue
+            if key not in timestamps:
+                # Conserver exactement le fuseau et l'interprétation de GNU date.
+                result = subprocess.run(["date", "-d", key, "+%s"],
+                                        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                        text=True)
+                timestamps[key] = number(result.stdout.strip(), -1) if result.returncode == 0 else -1
+            at = timestamps[key]
+        if at < cutoff:
+            continue
+        proto = tags.get(tag)
+        if proto is None:
+            choices = protocols.get(name, [])
+            proto = choices[0] if len(choices) == 1 else None
+        if (proto, name) not in db:
+            continue
+        if mode == "guard":
+            print(f"{proto}|{name}|{ip}|{at}")
+            continue
+        key = (proto, name, ip)
+        row = old.get(key, ["", "", "", "", ""])
+        first = number(row[3], at)
+        if number(row[4]) < cutoff:
+            first = at
+        print(f"{proto}|{name}|{ip}|{first}|{at}")
+        emitted.add(key)
+    if mode == "refresh":
+        for row in previous:
+            key = tuple(row[:3])
+            if number(row[4], -1) >= cutoff and key not in emitted:
+                print("|".join(row))
+                emitted.add(key)
+elif mode == "limits":
+    limits, guard, state, directory, pending, offenders, today, now, window, active, grace = sys.argv[2:]
+    now, window, active, grace = map(int, (now, window, active, grace))
+    db = index_db(directory)
+    ips = defaultdict(dict)
+    for line in lines(guard):
+        row = line.split("|")
+        if len(row) != 4:
+            continue
+        proto, name, ip, ts = row
+        # Même sémantique que les ensembles AWK : une IP compte une seule fois.
+        key = (proto, name)
+        ips[key][ip] = max(ips[key].get(ip, -1), number(ts, -1))
+    old = {}
+    for line in lines(state):
+        row = line.split("|")
+        if len(row) >= 3:
+            old.setdefault(tuple(row[:2]), row[2])
+    with open(pending, "w", encoding="utf-8", errors="surrogateescape") as p, \
+         open(offenders, "w", encoding="utf-8", errors="surrogateescape") as o:
+        for line in lines(limits):
+            row = line.split("|", 2)
+            if len(row) != 3:
+                continue
+            proto, name, raw = row
+            limit = number(raw)
+            key = (proto, name)
+            account = db.get(key)
+            if not name or not limit or account is None:
+                continue
+            exp = account[3] if len(account) > 3 else ""
+            flag = account[4] if len(account) > 4 else ""
+            if flag == "L" or (exp and exp <= today):
+                continue
+            observed = ips.get(key, {})
+            if len(observed) <= limit:
+                continue
+            first = number(old.get(key), now)
+            if first > now or first < now-window:
+                first = now
+            p.write(f"{proto}|{name}|{first}\n")
+            if now-first >= grace:
+                confirmed = sum(t > first and t >= now-active for t in observed.values())
+                if confirmed > limit:
+                    o.write(f"{proto}|{name}|{raw}|{confirmed}\n")
+else:
+    raise SystemExit("Mode batch inconnu")
+PY_BATCH
+}
+
 # Relève les compteurs de trafic de chaque compte et en déduit son activité.
 # Xray ne dit pas « qui est connecté » : il tient en revanche un compteur
 # d'octets par compte. Un compteur qui progresse = un compte en train de s'en
@@ -167,33 +336,16 @@ xsample_run(){
   # "%d" passe par un entier 32 bits et déborde au-delà de 4 Go de cumul
   # par compte, ce qui pouvait faire paraître "tot" plus petit que "prev"
   # (retour en arrière apparent) et déclarer à tort un compte inactif.
-  snap=$(timeout 2 xray api statsquery --server="$XAPI" -pattern "user>>>" 2>/dev/null \
+  snap=$(set -o pipefail; timeout 2 xray api statsquery --server="$XAPI" -pattern "user>>>" 2>/dev/null \
     | jq -r '.stat[]? | "\(.name) \(.value // 0)"' 2>/dev/null \
-    | awk '{ split($1, p, ">>>"); if (p[2] != "") t[p[2]] += $2 } END { for (u in t) printf "%s %.0f\n", u, t[u] }')
+    | awk '{ split($1, p, ">>>"); if (p[2] != "") t[p[2]] += $2 } END { for (u in t) printf "%s %.0f\n", u, t[u] }') || return 0
   [ -z "$snap" ] && return 0
   touch "$XSTAT"
   tmp=$(mktemp "${XSTAT}.XXXXXX") || return 0
-  while read -r em tot; do
-    [ -z "$em" ] && continue
-    row=$(awk -F'|' -v e="$em" '$1==e{print;exit}' "$XSTAT" 2>/dev/null)
-    prev=$(printf '%s' "$row" | cut -d'|' -f2); first=$(printf '%s' "$row" | cut -d'|' -f3)
-    last=$(printf '%s' "$row" | cut -d'|' -f4)
-    case "$prev"  in ''|*[!0-9]*) prev=0  ;; esac
-    case "$first" in ''|*[!0-9]*) first=0 ;; esac
-    case "$last"  in ''|*[!0-9]*) last=0  ;; esac
-    if [ -z "$row" ]; then
-      # Première observation : le compteur porte déjà le cumul depuis le
-      # démarrage de Xray. On l'enregistre comme référence sans en conclure
-      # que le compte est connecté maintenant.
-      first=0; last=$now
-    elif [ "$tot" -gt "$prev" ] 2>/dev/null; then
-      [ "$first" -eq 0 ] && first=$now
-      last=$now
-    elif [ "$first" -ne 0 ] && [ $(( now - last )) -ge 300 ]; then
-      first=0
-    fi
-    printf '%s|%s|%s|%s\n' "$em" "$tot" "$first" "$last" >> "$tmp"
-  done <<< "$snap"
+  if ! _x_batch sample "$XSTAT" "$now" 3<<< "$snap" > "$tmp"; then
+    rm -f "$tmp"; return 0
+  fi
+  [ -s "$tmp" ] || { rm -f "$tmp"; return 0; }
   if mv "$tmp" "$XSTAT" 2>/dev/null; then
     printf '%s\n' "$now" > "$stamp" 2>/dev/null || true
   else
@@ -252,6 +404,7 @@ _x_ip_refresh_sync(){
   seen=$(mktemp) || return 0
   tmp=$(mktemp) || { rm -f "$seen"; return 0; }
 
+  (set -o pipefail
   if [ -s /var/log/xray/access.log ]; then
     tail -n 6000 /var/log/xray/access.log 2>/dev/null | awk -v c="$cutstr" '
       /email:/ {
@@ -293,49 +446,11 @@ _x_ip_refresh_sync(){
         }
       }' | sort -u > "$seen"
   fi
+  ) || { rm -f "$seen" "$tmp"; return 1; }
 
-  while IFS='|' read -r name ip seen_ts inbound_tag; do
-    [ -n "$name" ] && [ -n "$ip" ] || continue
-    case "$seen_ts" in
-      ''|*[!0-9]*) seen_at=$(date -d "${seen_ts%%.*}" +%s 2>/dev/null) ;;
-      *) seen_at="$seen_ts" ;;
-    esac
-    case "$seen_at" in ''|*[!0-9]*) continue ;; esac
-    [ "$seen_at" -ge "$cutoff" ] 2>/dev/null || continue
-    case "$inbound_tag" in
-      vmess-in) proto=vmess ;;
-      vless-in) proto=vless ;;
-      trojan-in) proto=trojan ;;
-      ss-in) proto=ss ;;
-      *) proto=$(_x_proto_for_name "$name") ;;
-    esac
-    case "$proto" in vmess|vless|trojan|ss) ;; *) continue ;; esac
-    # Le tag d'inbound permet de distinguer deux comptes portant le même nom
-    # dans des protocoles différents ; on vérifie quand même que ce compte
-    # existe réellement dans la base du protocole avant de le comptabiliser.
-    xmeta "$proto" || continue
-    awk -v n="$name" '$1=="###"&&$2==n{f=1} END{exit !f}' "$XDB" 2>/dev/null || continue
-
-    row=$(awk -F'|' -v p="$proto" -v n="$name" -v i="$ip" '$1==p&&$2==n&&$3==i{print;exit}' "$XIPSTATE" 2>/dev/null)
-    first=$(printf '%s' "$row" | cut -d'|' -f4)
-    old_last=$(printf '%s' "$row" | cut -d'|' -f5)
-    case "$first" in ''|*[!0-9]*) first="$seen_at" ;; esac
-    case "$old_last" in ''|*[!0-9]*) old_last=0 ;; esac
-    # Après une vraie coupure, une IP qui revient démarre une nouvelle durée.
-    [ "$old_last" -ge "$cutoff" ] 2>/dev/null || first="$seen_at"
-    printf '%s|%s|%s|%s|%s\n' "$proto" "$name" "$ip" "$first" "$seen_at" >> "$tmp"
-  done < "$seen"
-
-  # Une ancienne IP n'est conservée que jusqu'à la fin de la fenêtre réelle.
-  # Surtout, son `last_seen` n'est JAMAIS remis à maintenant sans nouvelle
-  # ligne authentifiée dans access.log.
-  awk -F'|' 'NF>=5{print}' "$XIPSTATE" 2>/dev/null \
-    | while IFS='|' read -r proto name ip first last; do
-        case "$last" in ''|*[!0-9]*) continue ;; esac
-        [ "$last" -ge "$cutoff" ] 2>/dev/null || continue
-        awk -F'|' -v p="$proto" -v n="$name" -v i="$ip" '$1==p&&$2==n&&$3==i{f=1} END{exit !f}' "$tmp" 2>/dev/null \
-          || printf '%s|%s|%s|%s|%s\n' "$proto" "$name" "$ip" "$first" "$last" >> "$tmp"
-      done
+  if ! _x_batch refresh "$seen" "$XIPSTATE" /etc/nvpanel/db "$cutoff" > "$tmp"; then
+    rm -f "$seen" "$tmp"; return 1
+  fi
 
   state_tmp=$(mktemp "${XIPSTATE}.XXXXXX")
   if [ -n "$state_tmp" ] \
@@ -386,14 +501,15 @@ _x_guard_snapshot(){ # proto|compte|ip|dernier_evenement_epoch
   local now cutstr seen out name ip seen_ts inbound_tag seen_at proto
   now=$(date +%s)
   cutstr=$(date -d "$XIP_GUARD_WINDOW seconds ago" '+%Y/%m/%d %H:%M:%S' 2>/dev/null)
-  seen=$(mktemp) || return 0
-  out=$(mktemp) || { rm -f "$seen"; return 0; }
+  seen=$(mktemp) || return 1
+  out=$(mktemp) || { rm -f "$seen"; return 1; }
 
   # La protection ne se base pas sur une simple ancienne IP. Elle lit les
   # authentifications Xray récentes et conserve, pour chaque compte/IP, le
   # dernier événement réellement observé. Lors d'un changement de réseau, la
   # vieille IP cesse donc d'avancer ; deux utilisateurs réellement simultanés
   # continuent au contraire à produire des événements depuis leurs deux IP.
+  (set -o pipefail
   if [ -s /var/log/xray/access.log ]; then
     tail -n 12000 /var/log/xray/access.log 2>/dev/null | awk -v c="$cutstr" '
       /email:/ {
@@ -441,31 +557,17 @@ _x_guard_snapshot(){ # proto|compte|ip|dernier_evenement_epoch
       }
       END { for(k in last) { split(k,a,"|"); print a[1]"|"a[2]"|"last[k]"|"a[3] } }' > "$seen"
   fi
+  ) || { rm -f "$seen" "$out"; return 1; }
 
-  while IFS='|' read -r name ip seen_ts inbound_tag; do
-    [ -n "$name" ] && [ -n "$ip" ] || continue
-    case "$seen_ts" in
-      ''|*[!0-9]*) seen_at=$(date -d "${seen_ts%%.*}" +%s 2>/dev/null) ;;
-      *) seen_at="$seen_ts" ;;
-    esac
-    case "$seen_at" in ''|*[!0-9]*) continue ;; esac
-    [ "$seen_at" -ge $((now-XIP_GUARD_WINDOW)) ] 2>/dev/null || continue
-    case "$inbound_tag" in
-      vmess-in) proto=vmess ;;
-      vless-in) proto=vless ;;
-      trojan-in) proto=trojan ;;
-      ss-in) proto=ss ;;
-      *) proto=$(_x_proto_for_name "$name") ;;
-    esac
-    case "$proto" in vmess|vless|trojan|ss) ;; *) continue ;; esac
-    xmeta "$proto" || continue
-    awk -v n="$name" '$1=="###"&&$2==n{f=1} END{exit !f}' "$XDB" 2>/dev/null || continue
-    printf '%s|%s|%s|%s\n' "$proto" "$name" "$ip" "$seen_at" >> "$out"
-  done < "$seen"
+  if ! _x_batch guard "$seen" "$XIPSTATE" /etc/nvpanel/db "$((now-XIP_GUARD_WINDOW))" > "$out"; then
+    rm -f "$seen" "$out"; return 1
+  fi
 
-  sort -t'|' -k1,1 -k2,2 -k3,3 -k4,4nr "$out" 2>/dev/null \
-    | awk -F'|' '!seen[$1 FS $2 FS $3]++'
+  local rc=0
+  (set -o pipefail; sort -t'|' -k1,1 -k2,2 -k3,3 -k4,4nr "$out" 2>/dev/null \
+    | awk -F'|' '!seen[$1 FS $2 FS $3]++') || rc=$?
   rm -f "$seen" "$out"
+  return "$rc"
 }
 
 _x_ip_conn_since(){ # proto compte -> durée depuis la première IP encore connectée
@@ -549,48 +651,15 @@ xlimit_run(){
   offenders=$(mktemp) || return 0
   pending=$(mktemp) || { rm -f "$offenders"; return 0; }
   guard=$(mktemp) || { rm -f "$offenders" "$pending"; return 0; }
-  _x_guard_snapshot > "$guard"
-  today=$(date +%F); now=$(date +%s); fresh_cut=$((now-XIP_ACTIVE_WINDOW))
-
-  while IFS='|' read -r proto name lim; do
-    [ -n "$proto" ] && [ -n "$name" ] || continue
-    case "$lim" in ''|*[!0-9]*) lim=0 ;; esac
-    [ "$lim" -gt 0 ] 2>/dev/null || continue
-    xmeta "$proto" || continue
-    db="$XDB"
-    row=$(awk -v n="$name" '$1=="###"&&$2==n{print;exit}' "$db" 2>/dev/null)
-    [ -n "$row" ] || continue
-    ex=$(printf '%s\n' "$row" | awk '{print $4}')
-    fl=$(printf '%s\n' "$row" | awk '{print $5}')
-    [ "$fl" = "L" ] && continue
-    [ -n "$ex" ] && { [ "$ex" \< "$today" ] || [ "$ex" = "$today" ]; } && continue
-
-    count=$(awk -F'|' -v p="$proto" -v n="$name" '$1==p&&$2==n{a[$3]=1} END{for(i in a)c++; print c+0}' "$guard" 2>/dev/null)
-    count=${count:-0}
-    if [ "$count" -gt "$lim" ] 2>/dev/null; then
-      first_over=$(awk -F'|' -v p="$proto" -v n="$name" '$1==p&&$2==n{print $3;exit}' "$XOVERSTATE" 2>/dev/null)
-      case "$first_over" in ''|*[!0-9]*) first_over="$now" ;; esac
-      # Un ancien état laissé par un redémarrage ne doit jamais provoquer un
-      # verrouillage immédiat sur une nouvelle connexion.
-      if [ "$first_over" -gt "$now" ] 2>/dev/null || [ "$first_over" -lt $((now-XIP_GUARD_WINDOW)) ] 2>/dev/null; then
-        first_over="$now"
-      fi
-      printf '%s|%s|%s\n' "$proto" "$name" "$first_over" >> "$pending"
-
-      if [ $((now-first_over)) -ge "$XLIMIT_GRACE" ] 2>/dev/null; then
-        # Confirmation décisive : chaque IP comptée doit avoir continué à
-        # produire une activité authentifiée APRÈS le début du dépassement ET
-        # être encore dans la même fenêtre active que celle affichée par le
-        # panel. Une ancienne IP laissée par un changement de réseau disparaît
-        # donc sans verrouiller ; deux utilisateurs réellement simultanés restent.
-        confirmed=$(awk -F'|' -v p="$proto" -v n="$name" -v s="$first_over" -v f="$fresh_cut" \
-          '$1==p&&$2==n&&$4>s&&$4>=f{a[$3]=1} END{for(i in a)c++; print c+0}' "$guard" 2>/dev/null)
-        confirmed=${confirmed:-0}
-        [ "$confirmed" -gt "$lim" ] 2>/dev/null \
-          && printf '%s|%s|%s|%s\n' "$proto" "$name" "$lim" "$confirmed" >> "$offenders"
-      fi
-    fi
-  done < "$XLIMDB"
+  if ! _x_guard_snapshot > "$guard"; then
+    rm -f "$offenders" "$pending" "$guard"; return 0
+  fi
+  today=$(date +%F); now=$(date +%s)
+  if ! _x_batch limits "$XLIMDB" "$guard" "$XOVERSTATE" /etc/nvpanel/db \
+       "$pending" "$offenders" "$today" "$now" "$XIP_GUARD_WINDOW" \
+       "$XIP_ACTIVE_WINDOW" "$XLIMIT_GRACE"; then
+    rm -f "$offenders" "$pending" "$guard"; return 0
+  fi
 
   mv "$pending" "$XOVERSTATE" 2>/dev/null || rm -f "$pending"
   [ -s "$offenders" ] || { rm -f "$offenders" "$guard"; return 0; }
