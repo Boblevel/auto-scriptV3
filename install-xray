@@ -219,7 +219,16 @@ else
 fi
 
 # --- Façade nginx : 80 (clair) + $XPORT (TLS) → Xray ---------
-mkdir -p /etc/nginx/conf.d /var/www/certbot
+# L'installateur fonctionne avec umask 077 : sans permissions explicites,
+# Nginx ne peut pas lire les challenges HTTP-01 (403, certificat x509 rejeté).
+# N'ouvrir que les dossiers publics ACME, jamais les clés ni les autres fichiers.
+for _acme_path in /var/www/certbot /var/www/certbot/.well-known /var/www/certbot/.well-known/acme-challenge; do
+  [ ! -L "$_acme_path" ] || { err "Webroot ACME non standard (lien symbolique) : $_acme_path"; exit 1; }
+done
+mkdir -p /etc/nginx/conf.d /var/www/certbot/.well-known/acme-challenge \
+  || { err "Création du webroot HTTP-01 impossible."; exit 1; }
+chmod 755 /var/www/certbot /var/www/certbot/.well-known /var/www/certbot/.well-known/acme-challenge \
+  || { err "Permissions du webroot HTTP-01 non corrigées."; exit 1; }
 _ws_tmp=$(mktemp /etc/nginx/.nvpanel-ws.conf.XXXXXX) || { err "Fichier temporaire nginx impossible."; exit 1; }
 if ! cat > "$_ws_tmp" <<'EOF'
 proxy_http_version 1.1;

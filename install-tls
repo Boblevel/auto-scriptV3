@@ -89,20 +89,30 @@ _tls_webroot(){
     || _tls_fail 'Permissions du webroot Certbot non corrigées (755 nécessaires).'
 }
 _tls_http_probe(){
-  local dir=/var/www/certbot/.well-known/acme-challenge token name file result status body
+  local dir=/var/www/certbot/.well-known/acme-challenge token name file result status body rc
   token=$(openssl rand -hex 16) || return 1
   name="rhaff-preflight-$token"; file="$dir/$name"
   printf '%s' "$token" > "$file" && chmod 644 "$file" || { rm -f "$file"; return 1; }
-  # Tester par le DNS public (pas --resolve vers 127.0.0.1), y compris proxy/CDN.
+  # D'abord vérifier Nginx localement : différencier un 403 de permissions
+  # d'un problème de DNS / pare-feu / proxy devant le VPS.
+  result=$(curl --noproxy '*' --silent --show-error --connect-timeout 3 --max-time 8 \
+    --header "Host: $DOMAIN" --write-out '\n%{http_code}' \
+    "http://127.0.0.1/.well-known/acme-challenge/$name" 2>>/var/log/nvpanel-certbot.log)
+  rc=$?; status=${result##*$'\n'}; body=${result%$'\n'*}
+  if [ "$rc" -ne 0 ] || [ "$status" != 200 ] || [ "$body" != "$token" ]; then
+    rm -f "$file"
+    printf 'TLS DIAGNOSTIC: HTTP-01 local refusé par Nginx (HTTP %s, curl %s) : vérifier permissions de /var/www/certbot, fichier challenge et vhost du domaine.\n' \
+      "${status:-inconnu}" "$rc" >&2
+    return 1
+  fi
+  # Puis tester par le DNS public, y compris la couche proxy/CDN éventuelle.
   result=$(curl --noproxy '*' --silent --show-error --location --insecure --max-redirs 3 \
     --connect-timeout 6 --max-time 18 --retry 2 --retry-delay 2 \
     --write-out '\n%{http_code}' "http://$DOMAIN/.well-known/acme-challenge/$name" 2>>/var/log/nvpanel-certbot.log)
-  local rc=$?
+  rc=$?; status=${result##*$'\n'}; body=${result%$'\n'*}
   rm -f "$file"
-  status=${result##*$'\n'}
-  body=${result%$'\n'*}
-  if [ "$rc" -ne 0 ] || [ "$body" != "$token" ]; then
-    printf 'TLS DIAGNOSTIC: HTTP-01 inaccessible via %s:80 (HTTP %s, curl %s). Vérifier DNS, proxy, pare-feu fournisseur et permissions.\n' \
+  if [ "$rc" -ne 0 ] || [ "$status" != 200 ] || [ "$body" != "$token" ]; then
+    printf 'TLS DIAGNOSTIC: HTTP-01 public inaccessible via %s:80 (HTTP %s, curl %s) : vérifier DNS A/AAAA, proxy/CDN, routage et pare-feu fournisseur.\n' \
       "$DOMAIN" "${status:-inconnu}" "$rc" >&2
     return 1
   fi
