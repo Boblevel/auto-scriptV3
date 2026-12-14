@@ -375,9 +375,20 @@ if [ -n "$NVDOMAIN" ]; then
   fi
 fi
 
-# SSH SSL/TLS est facultatif sans domaine public valide : ne jamais bloquer
-# les autres protocoles à cause de DNS / Let's Encrypt / pare-feu du fournisseur.
+# Le certificat officiel est vérifié sur chaque installation avec domaine,
+# indépendamment de l'état de Stunnel. Ne jamais couper les comptes si ACME échoue.
 SSH_TLS_NOTE=''
+TLS_NOTE=''
+if [ -n "$NVDOMAIN" ]; then
+  if [ -x /usr/local/bin/install-tls ] \
+     && /usr/local/bin/install-tls auto >>"$INSTALL_LOG" 2>&1; then
+    TLS_NOTE='TLS public vérifié, WebSocket /vless HTTP 101'
+  else
+    TLS_NOTE=$(grep 'TLS DIAGNOSTIC:' "$INSTALL_LOG" | tail -1 || true)
+    TLS_NOTE=${TLS_NOTE:-'TLS non activé : consulter /var/log/rhaff-install.log'}
+    printf '\n  ${YLW}! %s${NC}\n' "$TLS_NOTE"
+  fi
+fi
 if [ -z "$NVDOMAIN" ]; then
   SSH_TLS_NOTE='en attente : domaine requis pour le certificat TLS'
 elif [ -s /etc/nvpanel/ssh-tls/port ] && [ -f /etc/systemd/system/nvpanel-ssh-tls.service ]; then
@@ -388,9 +399,9 @@ elif [ -s /etc/nvpanel/ssh-tls/port ] && [ -f /etc/systemd/system/nvpanel-ssh-tl
   else
     SSH_TLS_NOTE='déjà configuré et arrêté : état conservé'
   fi
-elif [ -x /usr/local/bin/install-tls ] && [ -x /usr/local/bin/install-ssh-tls ]; then
-  if /usr/local/bin/install-tls auto >>"$INSTALL_LOG" 2>&1 \
-     && /usr/local/bin/install-ssh-tls auto >>"$INSTALL_LOG" 2>&1; then
+elif [ -n "$TLS_NOTE" ] && [ "$TLS_NOTE" = 'TLS public vérifié, WebSocket /vless HTTP 101' ] \
+     && [ -x /usr/local/bin/install-ssh-tls ]; then
+  if /usr/local/bin/install-ssh-tls auto >>"$INSTALL_LOG" 2>&1; then
     SSH_TLS_NOTE="activé automatiquement : port $(cat /etc/nvpanel/ssh-tls/port)/tcp"
   else
     SSH_TLS_NOTE="en attente : vérifie le domaine, le port 80 et le journal $INSTALL_LOG"
@@ -426,10 +437,6 @@ DONE
 printf "${NC}\n"
 printf "   ${CYN}▶ Pour ouvrir le panel, tape l'une de ces commandes :${NC}\n\n"
 printf "         ${WHT}menu${NC}      ${GRY}·${NC}      ${WHT}acc${NC}      ${GRY}·${NC}      ${WHT}dgh${NC}\n\n"
-printf "   ${GRY}🌐 IP du serveur : %s${NC}\n\n" "$IPADDR"
-printf "   ${GRY}🔐 Port HTTPS / Xray : %s/tcp${NC}\n" "$NVPORT"
-printf "   ${GRY}🔌 Port Dropbear : %s/tcp${NC}\n" "$DROPBEAR_PORT"
-printf "   ${GRY}🔐 SSH SSL/TLS : %s${NC}\n\n" "$SSH_TLS_NOTE"
 if [ -n "$FAILED" ]; then
   printf "   ${YLW}⚠ Installation partielle : certains composants n'ont pas pu être${NC}\n"
   printf "   ${YLW}  récupérés.${NC} ${GRY}Vérifie la connexion puis tape : update${NC}\n\n"

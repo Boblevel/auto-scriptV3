@@ -391,10 +391,20 @@ if [ -x /usr/local/bin/install-xray ]; then
 else
   CONFIG_FAILED="$CONFIG_FAILED Xray"
 fi
-# SSH TLS pour les installations existantes : initialisation automatique si
-# absent, sans toucher aux ports existants ni relancer un service arrêté.
+# Réparer le TLS public même quand Stunnel existe déjà. install-tls ne touche
+# qu'aux directives de certificat du vhost RHAFF et à un reload Nginx si requis.
 SSH_TLS_NOTE=''
 _TLS_DOMAIN=$(cat /etc/nvpanel/domain 2>/dev/null || true)
+TLS_OK=0
+if [ -n "$_TLS_DOMAIN" ] && [ -x /usr/local/bin/install-tls ]; then
+  if /usr/local/bin/install-tls auto >>/var/log/rhaff-install.log 2>&1; then
+    TLS_OK=1
+  else
+    _TLS_CAUSE=$(grep 'TLS DIAGNOSTIC:' /var/log/rhaff-install.log | tail -1 || true)
+    printf '\n${YLW}! TLS non vérifié : %s${NC}\n' "${_TLS_CAUSE:-voir /var/log/rhaff-install.log}"
+    CONFIG_FAILED="$CONFIG_FAILED TLS-public"
+  fi
+fi
 if [ -s /etc/nvpanel/ssh-tls/port ] && [ -f /etc/systemd/system/nvpanel-ssh-tls.service ]; then
   if systemctl is-active --quiet nvpanel-ssh-tls; then
     SSH_TLS_NOTE="actif (port $(cat /etc/nvpanel/ssh-tls/port)/tcp conservé)"
@@ -405,9 +415,8 @@ elif [ -z "$_TLS_DOMAIN" ]; then
   SSH_TLS_NOTE='en attente : domaine public requis pour le certificat TLS'
 elif [[ " $FAILED " == *" install-tls"* || " $FAILED " == *" install-ssh-tls"* ]]; then
   SSH_TLS_NOTE='en attente : téléchargement des modules TLS incomplet'
-elif [ -x /usr/local/bin/install-tls ] && [ -x /usr/local/bin/install-ssh-tls ]; then
-  if /usr/local/bin/install-tls auto >>/var/log/rhaff-install.log 2>&1 \
-     && /usr/local/bin/install-ssh-tls auto >>/var/log/rhaff-install.log 2>&1; then
+elif [ "$TLS_OK" = 1 ] && [ -x /usr/local/bin/install-ssh-tls ]; then
+  if /usr/local/bin/install-ssh-tls auto >>/var/log/rhaff-install.log 2>&1; then
     SSH_TLS_NOTE="activé automatiquement (port $(cat /etc/nvpanel/ssh-tls/port)/tcp)"
   else
     SSH_TLS_NOTE='en attente : certificat/DNS/port 80, détails dans /var/log/rhaff-install.log'

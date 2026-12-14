@@ -8,7 +8,7 @@
 source /etc/nvpanel/lib/ui.sh
 # En mode auto : aucune invite ; code non nul si le certificat ne peut être établi.
 TLS_AUTO=0
-case "${1:-}" in auto|repair-hook) TLS_AUTO=1 ;; '') ;; *) err "Option inconnue : $1"; exit 2 ;; esac
+case "${1:-}" in auto|repair|repair-hook) TLS_AUTO=1 ;; '') ;; *) err "Option inconnue : $1"; exit 2 ;; esac
 tls_pause(){ [ "$TLS_AUTO" = 1 ] || pause; }
 [ "$EUID" -ne 0 ] && { err "Lance en root."; exit 1; }
 umask 077
@@ -49,6 +49,140 @@ NVPANEL_OLD_HOOK
   chmod 755 "$tmp" && mv "$tmp" "$file" || { rm -f "$tmp"; return 1; }
 }
 
+# Diagnostic TLS vérifiable : aucune action sur les comptes, Xray ou SSH.
+_tls_fail(){
+  printf 'TLS DIAGNOSTIC: %s\n' "$*" >&2
+  err "$*"; tls_pause; exit 1
+}
+_tls_valid_cert(){
+  [ -s "$CERT/fullchain.pem" ] && [ -s "$CERT/privkey.pem" ] \
+    && openssl x509 -in "$CERT/fullchain.pem" -noout -checkend 86400 >/dev/null 2>&1 \
+    && openssl x509 -in "$CERT/fullchain.pem" -noout -checkhost "$DOMAIN" >/dev/null 2>&1 \
+    && openssl verify -CAfile /etc/ssl/certs/ca-certificates.crt \
+       -untrusted "$CERT/fullchain.pem" "$CERT/fullchain.pem" >/dev/null 2>&1
+}
+_tls_dns(){
+  python3 - "$DOMAIN" "$IP" <<'PYDNS'
+import socket, sys
+name, server_ip = sys.argv[1:]
+try:
+    entries = socket.getaddrinfo(name, None, type=socket.SOCK_STREAM)
+    ips = sorted({item[4][0] for item in entries})
+except OSError as exc:
+    print('TLS DIAGNOSTIC: résolution DNS impossible pour %s : %s' % (name, exc), file=sys.stderr)
+    sys.exit(1)
+if not ips:
+    print('TLS DIAGNOSTIC: aucun A/AAAA pour %s' % name, file=sys.stderr)
+    sys.exit(1)
+print('TLS DNS %s -> %s' % (name, ', '.join(ips)))
+if server_ip and server_ip not in ips:
+    print('TLS DNS: l’IP publique du VPS (%s) n’est pas dans les réponses ; un proxy/CDN est possible. Vérification HTTP-01 obligatoire.' % server_ip)
+PYDNS
+}
+_tls_webroot(){
+  local root=/var/www/certbot
+  [ ! -L "$root" ] && [ ! -L "$root/.well-known" ] && [ ! -L "$root/.well-known/acme-challenge" ] \
+    || _tls_fail 'Webroot Certbot : lien symbolique inattendu, aucun chmod appliqué.'
+  mkdir -p "$root/.well-known/acme-challenge" \
+    || _tls_fail 'Impossible de créer /var/www/certbot/.well-known/acme-challenge.'
+  chmod 755 "$root" "$root/.well-known" "$root/.well-known/acme-challenge" \
+    || _tls_fail 'Permissions du webroot Certbot non corrigées (755 nécessaires).'
+}
+_tls_http_probe(){
+  local dir=/var/www/certbot/.well-known/acme-challenge token name file result status body
+  token=$(openssl rand -hex 16) || return 1
+  name="rhaff-preflight-$token"; file="$dir/$name"
+  printf '%s' "$token" > "$file" && chmod 644 "$file" || { rm -f "$file"; return 1; }
+  # Tester par le DNS public (pas --resolve vers 127.0.0.1), y compris proxy/CDN.
+  result=$(curl --noproxy '*' --silent --show-error --location --insecure --max-redirs 3 \
+    --connect-timeout 6 --max-time 18 --retry 2 --retry-delay 2 \
+    --write-out '\n%{http_code}' "http://$DOMAIN/.well-known/acme-challenge/$name" 2>>/var/log/nvpanel-certbot.log)
+  local rc=$?
+  rm -f "$file"
+  status=${result##*$'\n'}
+  body=${result%$'\n'*}
+  if [ "$rc" -ne 0 ] || [ "$body" != "$token" ]; then
+    printf 'TLS DIAGNOSTIC: HTTP-01 inaccessible via %s:80 (HTTP %s, curl %s). Vérifier DNS, proxy, pare-feu fournisseur et permissions.\n' \
+      "$DOMAIN" "${status:-inconnu}" "$rc" >&2
+    return 1
+  fi
+}
+_tls_nginx_cert(){
+  local conf=/etc/nginx/conf.d/rhaff.conf tmp backup
+  [ -f "$conf" ] && [ ! -L "$conf" ] || _tls_fail 'Façade /etc/nginx/conf.d/rhaff.conf absente ou non standard ; modification annulée.'
+  tmp=$(mktemp /etc/nginx/conf.d/.rhaff-tls-new.XXXXXX) || _tls_fail 'Fichier temporaire Nginx impossible.'
+  backup=$(mktemp /etc/nginx/conf.d/.rhaff-tls-backup.XXXXXX) || { rm -f "$tmp"; _tls_fail 'Sauvegarde Nginx impossible.'; }
+  if ! cp -a "$conf" "$backup"; then rm -f "$tmp" "$backup"; _tls_fail 'Sauvegarde Nginx impossible.'; fi
+  # Remplacer SEULEMENT les deux directives SSL de notre vhost. Aucune régénération Xray.
+  if ! python3 - "$conf" "$tmp" "$DOMAIN" "$CERT" <<'PYNG'
+import pathlib, re, sys
+source, target, domain, cert = sys.argv[1:]
+text = pathlib.Path(source).read_text()
+if not re.search(r'(?m)^[ \t]*server_name[ \t]+' + re.escape(domain) + r'[ \t]*;', text):
+    sys.exit('Le domaine ne correspond pas à la façade Nginx du panel.')
+for directive, filename in [('ssl_certificate', 'fullchain.pem'), ('ssl_certificate_key', 'privkey.pem')]:
+    pattern = re.compile(r'(?m)^([ \t]*' + directive + r'[ \t]+)\S+([ \t]*;)[ \t]*$')
+    if len(pattern.findall(text)) != 1:
+        sys.exit('Directive Nginx ambiguë : ' + directive)
+    text = pattern.sub(lambda m: m.group(1) + cert + '/' + filename + m.group(2), text)
+pathlib.Path(target).write_text(text)
+PYNG
+  then rm -f "$tmp" "$backup"; _tls_fail 'Impossible de préparer les directives TLS Nginx sans ambiguïté.'; fi
+  if ! cmp -s "$tmp" "$conf"; then
+    chmod --reference="$conf" "$tmp" && chown --reference="$conf" "$tmp" && mv -f "$tmp" "$conf" \
+      || { rm -f "$tmp" "$backup"; _tls_fail 'Installation des directives TLS Nginx échouée.'; }
+    if ! nginx -t >/dev/null 2>&1 || ! systemctl reload nginx >/dev/null 2>&1; then
+      cp -a "$backup" "$conf" 2>/dev/null
+      nginx -t >/dev/null 2>&1 && systemctl reload nginx >/dev/null 2>&1 || true
+      rm -f "$backup"
+      _tls_fail 'Nginx a refusé les directives TLS ; ancienne configuration restaurée.'
+    fi
+  else
+    rm -f "$tmp"
+  fi
+  rm -f "$backup"
+  return 0
+}
+_tls_served_cert(){
+  local port
+  port=$(cat /etc/nvpanel/xport 2>/dev/null || printf '443')
+  [[ "$port" =~ ^[0-9]{1,5}$ ]] && [ "$port" -ge 1 ] && [ "$port" -le 65535 ] || return 1
+  # Une vraie connexion HTTPS locale avec SNI et validation CA, sans -k.
+  curl --noproxy '*' --silent --show-error --head --http1.1 \
+    --resolve "$DOMAIN:$port:127.0.0.1" --connect-timeout 3 --max-time 8 \
+    --output /dev/null "https://$DOMAIN:$port/" 2>>/var/log/nvpanel-certbot.log
+}
+_tls_ws_probe(){
+  local port hdr key
+  port=$(cat /etc/nvpanel/xport 2>/dev/null || printf '443')
+  [[ "$port" =~ ^[0-9]{1,5}$ ]] && [ "$port" -ge 1 ] && [ "$port" -le 65535 ] \
+    || { printf 'TLS DIAGNOSTIC: port HTTPS invalide : %s\n' "$port" >&2; return 1; }
+  hdr=$(mktemp /tmp/rhaff-vless-ws.XXXXXX) || return 1
+  key=$(openssl rand -base64 16) || { rm -f "$hdr"; return 1; }
+  # Ne jamais utiliser -k : vérification du certificat public ET du SNI.
+  curl --noproxy '*' --silent --show-error --http1.1 \
+    --resolve "$DOMAIN:$port:127.0.0.1" --connect-timeout 3 --max-time 7 \
+    --header 'Upgrade: websocket' --header 'Connection: Upgrade' \
+    --header 'Sec-WebSocket-Version: 13' --header "Sec-WebSocket-Key: $key" \
+    --dump-header "$hdr" --output /dev/null "https://$DOMAIN:$port/vless" \
+    2>>/var/log/nvpanel-certbot.log || true
+  if ! grep -Eq '^HTTP/1\.[01] 101([[:space:]]|$)' "$hdr" \
+     || ! grep -qi '^Upgrade:[[:space:]]*websocket' "$hdr"; then
+    printf 'TLS DIAGNOSTIC: /vless n’a pas répondu HTTP 101 (port %s) ou le certificat TLS est rejeté.\n' "$port" >&2
+    rm -f "$hdr"; return 1
+  fi
+  rm -f "$hdr"
+}
+_tls_renew_timer(){
+  if systemctl list-unit-files certbot.timer --no-legend 2>/dev/null | grep -q '^certbot\.timer'; then
+    systemctl enable --now certbot.timer >/dev/null 2>&1 || return 1
+  elif [ ! -e /etc/cron.d/certbot ] && [ ! -e /etc/cron.d/nvpanel-certbot ]; then
+    # Ajouter un cron dédié seulement si la distribution ne fournit aucun timer/cron.
+    printf '17 3,15 * * * root /usr/bin/certbot -q renew\n' > /etc/cron.d/nvpanel-certbot \
+      && chmod 644 /etc/cron.d/nvpanel-certbot || return 1
+  fi
+}
+
 DOMAIN=$(cat /etc/nvpanel/domain 2>/dev/null)
 IP=$(cat /etc/nvpanel/ip 2>/dev/null)
 [ "$TLS_AUTO" = 1 ] || { banner; top; center " ACTIVATION TLS / HTTPS " "${BOLD}${WHT}"; bot; }
@@ -68,68 +202,45 @@ if [ "$TLS_AUTO" != 1 ]; then
   ask " Continuer ? (o/n) : " r; confirm "$r" || exit 0
 fi
 
-# Un certificat déjà valide est conservé : pas de demande ACME répétée,
-# aucun redémarrage inutile de nginx/Xray chez les clients existants.
+# Un certificat officiel déjà valide reste en place. Vérifier aussi le TLS effectivement
+# servi par Nginx et le véritable upgrade WebSocket /vless (HTTP 101).
 CERT=/etc/letsencrypt/live/$DOMAIN
-if [ "$TLS_AUTO" = 1 ] && [ -s "$CERT/fullchain.pem" ] && [ -s "$CERT/privkey.pem" ] \
-   && openssl x509 -in "$CERT/fullchain.pem" -noout -checkend 86400 >/dev/null 2>&1 \
-   && openssl x509 -in "$CERT/fullchain.pem" -noout -checkhost "$DOMAIN" >/dev/null 2>&1; then
-  _renewal_hook || exit 1
-  printf 'TLS : certificat valide existant pour %s, conservé.\n' "$DOMAIN"
-  exit 0
-fi
-
-export DEBIAN_FRONTEND=noninteractive
-printf "${CYN}➜${NC} Préparation…\n"
-apt-get -o Acquire::Retries=3 -o DPkg::Lock::Timeout=120 install -y certbot >/dev/null 2>&1 || { err "Installation de certbot échouée."; tls_pause; exit 1; }
-mkdir -p /var/www/certbot
-
-# nginx doit tourner (il sert le challenge sur le port 80) — AUCUNE coupure
-[ -x /usr/local/bin/install-xray ] && command -v xray >/dev/null 2>&1 || true
+_tls_dns || _tls_fail 'Domaine non résolu : corriger les enregistrements DNS A/AAAA.'
+_tls_webroot
 if ! nginx -t >/dev/null 2>&1; then
-  err "Configuration Nginx invalide : certificat non demandé, services préservés."
-  tls_pause; exit 1
+  _tls_fail 'nginx -t en échec : aucun certificat demandé, configuration existante préservée.'
 fi
 if ! systemctl is-active --quiet nginx; then
-  systemctl start nginx >/dev/null 2>&1 || { err "Nginx indisponible pour HTTP-01."; tls_pause; exit 1; }
+  _tls_fail 'Nginx inactif : démarrer le service séparément avant la réparation TLS.'
 fi
-
-printf "${CYN}➜${NC} Obtention du certificat Let's Encrypt…\n"
-certbot certonly --webroot -w /var/www/certbot --non-interactive --agree-tos --keep-until-expiring \
-  -m "admin@$DOMAIN" -d "$DOMAIN" >>/var/log/nvpanel-certbot.log 2>&1
-CERTBOT_RC=$?
-
-CERT=/etc/letsencrypt/live/$DOMAIN
-if [ "$CERTBOT_RC" -eq 0 ] && [ -f "$CERT/fullchain.pem" ] && [ -f "$CERT/privkey.pem" ]; then
-  # régénère la façade nginx : install-xray détecte le certificat officiel
-  if ! [ -x /usr/local/bin/install-xray ] || ! /usr/local/bin/install-xray auto >/dev/null 2>&1 \
-     || ! nginx -t >/dev/null 2>&1; then
-    err "Certificat obtenu, mais la façade nginx n'a pas pu l'appliquer."
-    tls_pause; exit 1
-  fi
-  touch /etc/nvpanel/tls_on; chmod 600 /etc/nvpanel/tls_on 2>/dev/null
-  systemctl reload nginx >/dev/null 2>&1 || systemctl restart nginx >/dev/null 2>&1
-  _renewal_hook || { err "Hook TLS non mis à jour (configuration personnalisée conservée)."; tls_pause; exit 1; }
-  TLS_OPTIONAL_WARN=""
-  if [ -x /usr/local/bin/nvpanel-hysteria ] && grep -q '^### ' /etc/nvpanel/db/hysteria 2>/dev/null; then
-    /usr/local/bin/nvpanel-hysteria rebuild >/dev/null 2>&1 || TLS_OPTIONAL_WARN="$TLS_OPTIONAL_WARN Hysteria2"
-  fi
-  if systemctl is-active --quiet nvpanel-sstp 2>/dev/null && [ -x /usr/local/bin/install-sstp ]; then
-    /usr/local/bin/install-sstp auto >/dev/null 2>&1 || TLS_OPTIONAL_WARN="$TLS_OPTIONAL_WARN SSTP"
-  fi
-  [ "$TLS_AUTO" = 1 ] || { clear; banner; top; center " ✔  TLS ACTIF " "${BOLD}${GRN}"; bot; }
-  ok "HTTPS activé sur $DOMAIN (certificat officiel Let's Encrypt)."
-  printf "   ${GRY}Tes comptes Vmess/Vless/Trojan continuent de marcher — désormais avec un vrai certificat.${NC}\n"
-  [ -z "$TLS_OPTIONAL_WARN" ] || warn "Certificat actif, mais redémarrage à vérifier :$TLS_OPTIONAL_WARN."
-  printf "   ${GRY}Renouvellement automatique.${NC}\n"
+if ! _tls_valid_cert; then
+  export DEBIAN_FRONTEND=noninteractive
+  command -v certbot >/dev/null 2>&1 || \
+    apt-get -o Acquire::Retries=3 -o DPkg::Lock::Timeout=120 install -y certbot >>/var/log/nvpanel-certbot.log 2>&1 \
+    || _tls_fail 'Installation de Certbot échouée (APT ou réseau indisponible).'
+  _tls_http_probe || _tls_fail 'HTTP-01 inaccessible : Certbot non lancé, éviter les échecs et les limites de débit.'
+  printf "${CYN}➜${NC} Obtention du certificat officiel Let's Encrypt…\n"
+  certbot certonly --webroot -w /var/www/certbot --non-interactive --agree-tos --keep-until-expiring \
+    -m "admin@$DOMAIN" -d "$DOMAIN" >>/var/log/nvpanel-certbot.log 2>&1 \
+    || _tls_fail 'Certbot a refusé le domaine : vérifier /var/log/nvpanel-certbot.log (DNS, HTTP-01, limites ACME).'
+  _tls_valid_cert || _tls_fail 'Certificat obtenu mais chaîne non fiable, nom incorrect ou expiration proche.'
 else
-  # Échec : on ne casse RIEN. L'auto-signé reste, les comptes marchent toujours.
-  nginx -t >/dev/null 2>&1 && systemctl reload nginx >/dev/null 2>&1
-  [ "$TLS_AUTO" = 1 ] || { clear; banner; top; center " TLS NON ACTIVÉ " "${BOLD}${YLW}"; bot; }
-  warn "Certificat Let's Encrypt non obtenu (détails : /var/log/nvpanel-certbot.log)."
-  printf "   ${GRN}Aucune inquiétude :${NC} ${GRY}tes comptes fonctionnent toujours (certificat auto-signé).${NC}\n"
-  printf "   ${GRY}Vérifie que %s pointe vers %s et que HTTP-01 atteint le port 80.${NC}\n" "$DOMAIN" "$IP"
-  tls_pause
-  exit 1
+  printf 'TLS : certificat officiel valide déjà présent pour %s.\n' "$DOMAIN"
 fi
+_tls_nginx_cert
+# Lors d'un renouvellement ancien, la configuration peut déjà pointer vers les
+# bons fichiers, mais Nginx peut encore servir le certificat chargé en mémoire.
+if ! _tls_served_cert; then
+  nginx -t >/dev/null 2>&1 && systemctl reload nginx >/dev/null 2>&1 \
+    || _tls_fail 'Nginx ne peut pas recharger le certificat officiel.'
+  _tls_served_cert || _tls_fail 'Certificat TLS présenté invalide (x509) ou port HTTPS inaccessible.'
+fi
+_tls_ws_probe || _tls_fail 'WebSocket /vless : handshake HTTP 101 absent ; vérifier le backend Xray 127.0.0.1:8081.'
+_renewal_hook || _tls_fail 'Hook de renouvellement TLS non installable ; hook personnalisé conservé.'
+_tls_renew_timer || _tls_fail 'Renouvellement automatique Certbot non activé (timer/cron).'
+touch /etc/nvpanel/tls_on && chmod 600 /etc/nvpanel/tls_on 2>/dev/null \
+  || _tls_fail 'Marqueur TLS non enregistrable.'
+ok "Certificat Let's Encrypt valide, Nginx HTTPS et WebSocket /vless HTTP 101 vérifiés."
+printf 'TLS : renouvellement automatique actif.\n'
+
 tls_pause
