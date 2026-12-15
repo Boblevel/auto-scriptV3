@@ -16,7 +16,7 @@ header(){
 # Fiche dédiée à Stunnel : comptes SSH existants, sans duplication ni
 # modification des bases (SSH, SlowDNS et UDP restent inchangés).
 tls_account_card(){
-  local user="$1" row saved_user pass created exp lim quota bandwidth domain port state
+  local user="$1" row saved_user pass created exp lim quota bandwidth domain port state udp_port cert_fp cert_path p
   [[ "$user" =~ ^[a-z_][a-z0-9_-]{0,31}$ ]] || return 1
   row=$(awk -F'|' -v u="$user" '$1==u {print; exit}' /etc/nvpanel/db/ssh_meta 2>/dev/null)
   saved_user=''; pass='(inconnu)'; created='-'; exp=''
@@ -42,6 +42,26 @@ tls_account_card(){
   port=$(cat "$PORT_FILE" 2>/dev/null); port=${port:-'(non configuré)'}
   state=$($CLI list 2>/dev/null | awk -F'|' -v u="$user" '$1==u {print $5; exit}')
   state=${state:-inconnu}
+  udp_port='(indisponible)'
+  for p in 7300 7200 7100; do
+    if systemctl is-active --quiet "nvpanel-badvpn-$p" 2>/dev/null \
+       && ss -H -ltn "( sport = :$p )" 2>/dev/null \
+         | awk -v a="127.0.0.1:$p" '$4==a {ok=1} END{exit !ok}'; then
+      udp_port=$p; break
+    fi
+  done
+  cert_path="/etc/letsencrypt/live/$domain/fullchain.pem"
+  cert_fp='(certificat officiel indisponible)'
+  if [ -s "$cert_path" ]; then
+    if openssl x509 -in "$cert_path" -noout -checkend 86400 >/dev/null 2>&1 \
+       && openssl x509 -in "$cert_path" -noout -checkhost "$domain" >/dev/null 2>&1; then
+      cert_fp=$(openssl x509 -in "$cert_path" -noout -fingerprint -sha256 2>/dev/null \
+        | cut -d= -f2-)
+      [ -n "$cert_fp" ] || cert_fp='(empreinte indisponible)'
+    else
+      cert_fp='(certificat expiré ou ne couvrant pas le SNI)'
+    fi
+  fi
 
   cat <<EOF
 █║║▌║▌𝗔𝗖𝗖𝗢𝗨𝗡𝗧 𝗦𝗦𝗛-𝗨𝗗𝗣║▌║▌║█
@@ -53,8 +73,12 @@ tls_account_card(){
 📅  𝐂𝐫𝐞𝐚𝐭𝐞𝐝  : $(_fmtd "$created")
 ⏳  𝐄𝐱𝐩𝐢𝐫𝐞𝐝  : $(_fmtd "$exp")
 ==================================
-Hôte / SNI : $domain
+Host       : $domain
 Port TLS   : $port
+SNI        : $domain
+UDPGW host : 127.0.0.1 (via SSH, non public)
+UDPGW port : $udp_port
+SHA-256 TLS: $cert_fp
 Client     : TLS/SSL (stunnel)
 Payload    : aucun (non requis en SSH sur TLS direct)
 ==================================
@@ -175,6 +199,7 @@ while true; do
   compact_menu_entry '5' '🔐' 'Verrouiller / Déverrouiller'
   compact_menu_entry '7' '🗑️' 'Supprimer un compte'
   compact_menu_entry '8' '🎁' 'Compte test 24 h'
+  compact_menu_entry '9' '🩺' 'Diagnostic SSH TLS / Barka Tunnel'
   compact_menu_entry '0' '⬅️' 'Retour'
   menu_box_bot
   ask 'Choix : ' choice || break
@@ -183,6 +208,7 @@ while true; do
     3) header; view_account ;; 4) header; renew_account ;;
     5) header; manage_lock ;;
     7) header; delete_account ;; 8) header; validate_ready && create_account trial ;;
+    9) header; /usr/local/bin/install-ssh-tls diagnose; pause ;;
     0) break ;; *) warn 'Option invalide.'; sleep 1 ;;
   esac
 done

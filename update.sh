@@ -408,6 +408,11 @@ fi
 if [ -s /etc/nvpanel/ssh-tls/port ] && [ -f /etc/systemd/system/nvpanel-ssh-tls.service ]; then
   if systemctl is-active --quiet nvpanel-ssh-tls; then
     SSH_TLS_NOTE="actif (port $(cat /etc/nvpanel/ssh-tls/port)/tcp conservé)"
+    if [ -x /usr/local/bin/install-ssh-tls ] \
+       && ! /usr/local/bin/install-ssh-tls diagnose >>/var/log/rhaff-install.log 2>&1; then
+      CONFIG_FAILED="$CONFIG_FAILED diagnostic-SSH-TLS"
+      SSH_TLS_NOTE="actif, diagnostic à vérifier (aucun redémarrage Stunnel)"
+    fi
   else
     SSH_TLS_NOTE='configuré, arrêté : aucune réactivation automatique'
   fi
@@ -419,7 +424,7 @@ elif [ "$TLS_OK" = 1 ] && [ -x /usr/local/bin/install-ssh-tls ]; then
   if /usr/local/bin/install-ssh-tls auto >>/var/log/rhaff-install.log 2>&1; then
     SSH_TLS_NOTE="activé automatiquement (port $(cat /etc/nvpanel/ssh-tls/port)/tcp)"
   else
-    SSH_TLS_NOTE='en attente : certificat/DNS/port 80, détails dans /var/log/rhaff-install.log'
+    SSH_TLS_NOTE='en attente : diagnostic Stunnel dans /var/log/rhaff-install.log'
   fi
 else
   SSH_TLS_NOTE='en attente : installateurs TLS indisponibles'

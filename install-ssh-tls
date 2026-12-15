@@ -15,7 +15,94 @@ MODE=${1:-interactive}
 say(){ printf '%s\n' "$*"; }
 fail(){ say "ERREUR SSH TLS : $*" >&2; exit 1; }
 [ "$(id -u)" -eq 0 ] || fail 'Exécuter en root.'
-case "$MODE" in interactive|auto|status) ;; *) fail 'Option invalide (interactive|auto|status).' ;; esac
+case "$MODE" in interactive|auto|status|diagnose|repair) ;; *) fail 'Option invalide (interactive|auto|status|diagnose|repair).' ;; esac
+
+# Valider la négociation TLS (autorité de confiance + SNI) et la bannière SSH réelle.
+_tls_ssh_probe(){
+  local domain="$1" port="$2"
+  python3 - "$domain" "$port" <<'PY_TLS_SSH'
+import socket, ssl, sys
+name, port = sys.argv[1], int(sys.argv[2])
+try:
+    context = ssl.create_default_context()
+    with socket.create_connection(('127.0.0.1', port), timeout=6) as conn:
+        with context.wrap_socket(conn, server_hostname=name) as tls:
+            tls.settimeout(6)
+            banner = tls.recv(256)
+            if not banner.startswith((b'SSH-2.0-', b'SSH-1.99-')):
+                raise ValueError('bannière SSH absente derrière Stunnel')
+            print('TLS/SSH : certificat public vérifié (SNI), version SSH reçue')
+except (OSError, ssl.SSLError, ValueError) as exc:
+    print('ERREUR SSH TLS : handshake TLS/SSH échoué : %s' % exc, file=sys.stderr)
+    sys.exit(1)
+PY_TLS_SSH
+}
+
+# UDPGW est un serveur TCP local utilisé à travers la connexion SSH, non un port UDP public.
+_udpgw_port(){
+  local p
+  for p in 7300 7200 7100; do
+    if systemctl is-active --quiet "nvpanel-badvpn-$p" 2>/dev/null \
+       && ss -H -ltn "( sport = :$p )" 2>/dev/null \
+         | awk -v a="127.0.0.1:$p" '$4==a{found=1} END{exit !found}'; then
+      printf '%s\n' "$p"
+      return 0
+    fi
+  done
+  return 1
+}
+
+_tls_diagnose(){
+  local domain port cert fp udp ips rc=0
+  domain=$(cat /etc/nvpanel/domain 2>/dev/null || true)
+  port=$(cat "$PORT_FILE" 2>/dev/null || true)
+  cert="/etc/letsencrypt/live/$domain/fullchain.pem"
+  say "SSH TLS : diagnostic (aucune modification)"
+  if ! [[ "$domain" =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$ ]]; then
+    say 'ERREUR SSH TLS : domaine manquant ou invalide.' >&2; return 1
+  fi
+  ips=$(getent ahosts "$domain" 2>/dev/null | awk '{print $1}' | sort -u | tr '\n' ' ')
+  if [ -z "$ips" ]; then
+    say "ERREUR SSH TLS : aucun enregistrement DNS résolu pour $domain." >&2; rc=1
+  else
+    say "DNS $domain : $ips"
+    # Une correspondance directe n'est pas obligatoire si le domaine utilise un CDN.
+    local ip
+    ip=$(cat /etc/nvpanel/ip 2>/dev/null || true)
+    case " $ips " in *" $ip "*) ;; *)
+      [ -z "$ip" ] || say "AVERTISSEMENT : DNS différent de l'IP du VPS ($ip), possible CDN/proxy."
+    esac
+  fi
+  if [ ! -s "$cert" ] || ! openssl x509 -in "$cert" -noout -checkend 86400 >/dev/null 2>&1 \
+     || ! openssl x509 -in "$cert" -noout -checkhost "$domain" >/dev/null 2>&1; then
+    say "ERREUR SSH TLS : certificat Let’s Encrypt manquant, expiré ou non valide pour $domain." >&2; rc=1
+  else
+    fp=$(openssl x509 -in "$cert" -noout -fingerprint -sha256 2>/dev/null)
+    say "${fp:-Empreinte SHA-256 indisponible}"
+  fi
+  if ! [[ "$port" =~ ^[0-9]{1,5}$ ]] || [ "$port" -lt 1024 ] || [ "$port" -gt 65535 ]; then
+    say 'ERREUR SSH TLS : port Stunnel manquant ou invalide.' >&2; rc=1
+  elif ! systemctl is-active --quiet "$SERVICE"; then
+    say "ERREUR SSH TLS : service $SERVICE inactif (journalctl -u $SERVICE)." >&2; rc=1
+  elif ! ss -H -ltn "( sport = :$port )" 2>/dev/null | grep -q .; then
+    say "ERREUR SSH TLS : aucun service à l’écoute sur $port/tcp." >&2; rc=1
+  elif ! _tls_ssh_probe "$domain" "$port"; then
+    rc=1
+  fi
+  udp=$(_udpgw_port || true)
+  if [ -n "$udp" ]; then
+    say "UDPGW : 127.0.0.1:$udp (TCP, accessible via le tunnel SSH)"
+  else
+    say 'AVERTISSEMENT : UDPGW non actif sur 7300/7200/7100 ; le tunnel SSH/TLS peut fonctionner sans UDPGW.'
+  fi
+  say "Port Stunnel : ${port:-non configuré}/tcp (ouvrir chez l’hébergeur si nécessaire)."
+  return "$rc"
+}
+
+if [ "$MODE" = diagnose ]; then
+  _tls_diagnose
+  exit $?
+fi
 
 if [ "$MODE" = status ]; then
   if ! [ -f "$PORT_FILE" ]; then say 'SSH TLS non configuré.'; exit 0; fi
@@ -35,6 +122,11 @@ openssl x509 -in "$CERT" -noout -checkend 86400 >/dev/null 2>&1 \
   || fail "Certificat $DOMAIN expiré ou proche de l'expiration. Renouveler TLS."
 openssl x509 -in "$CERT" -noout -checkhost "$DOMAIN" 2>/dev/null | grep -q 'does match certificate' \
   || fail "Le certificat ne couvre pas $DOMAIN (SNI)."
+openssl verify -CAfile /etc/ssl/certs/ca-certificates.crt \
+  -untrusted "$CERT" "$CERT" >/dev/null 2>&1 \
+  || fail 'Chaîne TLS non reconnue par les autorités de confiance (certificat autosigné ou chaîne incomplète).'
+getent ahosts "$DOMAIN" >/dev/null 2>&1 \
+  || fail "Domaine $DOMAIN non résolu par DNS. Ne rien modifier."
 openssl pkey -in "$KEY" -noout >/dev/null 2>&1 || fail 'Clé TLS illisible ou invalide.'
 # Refuser une paire de certificat/clé dépareillée avant de toucher au service.
 CERT_PUB=$(openssl x509 -in "$CERT" -pubkey -noout 2>/dev/null | openssl pkey -pubin -outform DER 2>/dev/null | sha256sum | cut -d' ' -f1)
@@ -92,6 +184,17 @@ elif ss -H -ltnp '( sport = :22 )' 2>/dev/null | grep -q 'sshd'; then
   BACKEND=22
 fi
 [ -n "$BACKEND" ] || fail 'Aucun serveur Dropbear/SSH actif détecté. Ne rien modifier.'
+
+# Sur un VPS déjà opérationnel, ne pas écraser une configuration fonctionnelle.
+if [ "$MODE" = auto ] && [ -s "$PORT_FILE" ] \
+   && [ -f "$UNIT" ] && systemctl is-active --quiet "$SERVICE"; then
+  if _tls_diagnose; then
+    say 'SSH SSL/TLS existant sain : aucune configuration ni service modifié.'
+    exit 0
+  fi
+  # Diagnostic seulement : réparation explicite pour protéger les clients connectés.
+  fail 'Stunnel existant : diagnostic en échec, aucune modification. Utiliser install-ssh-tls repair après vérification.'
+fi
 command -v apt-get >/dev/null 2>&1 || fail 'apt-get absent : Debian/Ubuntu requis.'
 if ! command -v stunnel4 >/dev/null 2>&1; then
   export DEBIAN_FRONTEND=noninteractive
@@ -152,12 +255,13 @@ PrivateTmp=true
 [Install]
 WantedBy=multi-user.target
 EOF_UNIT
-# Déploiement autonome du hook : fonctionne même si TLS avait été activé
-# AVANT la mise à jour du panel et sans réexécuter Certbot.
+# Hook dédié : redémarrage du seul Stunnel actif après renouvellement du bon domaine.
 cat > "$TMPDIR/new.hook" <<'EOF_HOOK'
 #!/bin/sh
-systemctl is-active --quiet nvpanel-ssh-tls 2>/dev/null && systemctl restart nvpanel-ssh-tls >/dev/null 2>&1
-exit 0
+domain=$(cat /etc/nvpanel/domain 2>/dev/null)
+[ -n "$domain" ] && [ "${RENEWED_LINEAGE:-}" = "/etc/letsencrypt/live/$domain" ] || exit 0
+systemctl is-active --quiet nvpanel-ssh-tls 2>/dev/null || exit 0
+systemctl restart nvpanel-ssh-tls >/dev/null 2>&1
 EOF_HOOK
 chmod 600 "$TMPDIR/new.conf" "$TMPDIR/new.unit"
 chmod 755 "$TMPDIR/new.hook"
@@ -183,6 +287,12 @@ if ! [[ "$MAINPID" =~ ^[1-9][0-9]*$ ]] \
   rollback
   fail "Stunnel ne détient pas le port $PORT."
 fi
+# Un service actif n’est pas suffisant : contrôler le certificat réellement servi
+# puis la bannière SSH avant de conserver la nouvelle configuration.
+if ! _tls_ssh_probe "$DOMAIN" "$PORT"; then
+  rollback
+  fail "Négociation TLS/SSH invalide sur $PORT ; configuration Stunnel restaurée."
+fi
 # Ne changer les règles de pare-feu qu'après démarrage vérifié.
 if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q '^Status: active'; then
   ufw allow "$PORT/tcp" >/dev/null 2>&1 || say "ATTENTION : ouvrir $PORT/tcp dans UFW."
@@ -198,5 +308,12 @@ say 'SSH SSL/TLS activé (comptes SSH existants réutilisés, sans duplication).
 say "Hôte / SNI : $DOMAIN"
 say "Port TLS    : $PORT/tcp"
 say "SSH interne : 127.0.0.1:$BACKEND"
+say "$(openssl x509 -in "$CERT" -noout -fingerprint -sha256 2>/dev/null)"
+_udpgw_ready=$(_udpgw_port || true)
+if [ -n "$_udpgw_ready" ]; then
+  say "UDPGW : 127.0.0.1:$_udpgw_ready (via SSH, pas un port UDP public)"
+else
+  say "AVERTISSEMENT : UDPGW indisponible ; vérifier nvpanel-badvpn-7300."
+fi
 say 'HTTP Injector : SSL/TLS → SSH, TLS/SSL (stunnel), SNI = ce domaine.'
 say 'Ouvrir aussi ce port TCP dans le pare-feu du fournisseur si nécessaire.'

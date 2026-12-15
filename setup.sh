@@ -396,6 +396,8 @@ elif [ -s /etc/nvpanel/ssh-tls/port ] && [ -f /etc/systemd/system/nvpanel-ssh-tl
   # ne pas réactiver un service que l'administrateur avait arrêté.
   if systemctl is-active --quiet nvpanel-ssh-tls; then
     SSH_TLS_NOTE="actif : port $(cat /etc/nvpanel/ssh-tls/port)/tcp"
+    /usr/local/bin/install-ssh-tls diagnose >>"$INSTALL_LOG" 2>&1 \
+      || printf "\n  ${YLW}! SSH TLS actif mais diagnostic en échec : consulter %s.${NC}\n" "$INSTALL_LOG"
   else
     SSH_TLS_NOTE='déjà configuré et arrêté : état conservé'
   fi
@@ -404,7 +406,7 @@ elif [ -n "$TLS_NOTE" ] && [ "$TLS_NOTE" = 'TLS public vérifié, WebSocket /vle
   if /usr/local/bin/install-ssh-tls auto >>"$INSTALL_LOG" 2>&1; then
     SSH_TLS_NOTE="activé automatiquement : port $(cat /etc/nvpanel/ssh-tls/port)/tcp"
   else
-    SSH_TLS_NOTE="en attente : vérifie le domaine, le port 80 et le journal $INSTALL_LOG"
+    SSH_TLS_NOTE="en attente : diagnostic précis dans $INSTALL_LOG"
     printf "\n  ${YLW}! SSH SSL/TLS non activé : %s.${NC}\n" "$SSH_TLS_NOTE"
   fi
 else

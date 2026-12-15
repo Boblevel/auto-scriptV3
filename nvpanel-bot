@@ -4,7 +4,7 @@
 #  stdlib uniquement · reserve a l'ADMIN · boutons horizontaux
 #  Config : /etc/nvpanel/bot.conf  ->  TOKEN=...  ADMIN=...
 # ============================================================
-import json, subprocess, urllib.request, urllib.parse, time, shlex
+import json, subprocess, urllib.request, urllib.parse, time, shlex, socket
 
 CONF = "/etc/nvpanel/bot.conf"
 
@@ -244,6 +244,38 @@ def main_kb():
         [{"text": "\U0001F504 Rafra\u00eechir le menu", "callback_data": "menu"}],
     ]}
 
+def tls_udpgw_port():
+    # UDPGW écoute uniquement en TCP loopback : destination depuis le tunnel SSH.
+    for port in (7300, 7200, 7100):
+        try:
+            active = subprocess.run(["systemctl", "is-active", "--quiet", "nvpanel-badvpn-%d" % port],
+                                    capture_output=True, timeout=3).returncode == 0
+            if active:
+                with socket.create_connection(("127.0.0.1", port), timeout=1):
+                    return str(port)
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+    return "(indisponible)"
+
+def tls_fingerprint():
+    domain = read_file("/etc/nvpanel/domain")
+    if not domain or not all(c.isalnum() or c in '.-' for c in domain):
+        return "(certificat absent)"
+    cert = "/etc/letsencrypt/live/%s/fullchain.pem" % domain
+    try:
+        for args in (["-checkend", "86400"], ["-checkhost", domain]):
+            result = subprocess.run(["openssl", "x509", "-in", cert, "-noout", *args],
+                                    capture_output=True, text=True, timeout=4)
+            if result.returncode != 0:
+                return "(certificat expiré ou SNI incorrect)"
+        result = subprocess.run(["openssl", "x509", "-in", cert, "-noout", "-fingerprint", "-sha256"],
+                                capture_output=True, text=True, timeout=4)
+        if result.returncode == 0 and "=" in result.stdout:
+            return result.stdout.strip().split("=", 1)[1]
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    return "(certificat absent)"
+
 def tls_info():
     """SSH SSL/TLS is a listener over the existing SSH account database."""
     domain = read_file("/etc/nvpanel/domain") or "Domaine absent"
@@ -318,12 +350,16 @@ def tls_account_card(username, password=None, created=None, expiry=None):
             "==================================\n"
             "Hôte / SNI : %s\n"
             "Port TLS   : %s\n"
+            "SNI        : %s\n"
+            "UDPGW host : 127.0.0.1 (via SSH)\n"
+            "UDPGW port : %s\n"
+            "SHA-256 TLS: %s\n"
             "Client     : TLS/SSL (stunnel)\n"
             "Payload    : aucun (non requis en SSH sur TLS direct)\n"
             "==================================\n"
             "État : %s" % (username, password or "(inconnu)", devices, bandwidth,
                            fmt_date(created or "-"), fmt_date(expiry or "-"),
-                           domain, port, state))
+                           domain, port, domain, tls_udpgw_port(), tls_fingerprint(), state))
 
 def tls_active():
     try:
@@ -338,6 +374,7 @@ def tls_kb():
          {"text": "📋 Comptes", "callback_data": "tls:list"}],
         [{"text": "🎁 Test 24h", "callback_data": "tls:trial"},
          {"text": "🔍 Connexion", "callback_data": "tls:info"}],
+        [{"text": "🩺 Diagnostic", "callback_data": "tls:diagnose"}],
         [{"text": "👤 Revoir un compte", "callback_data": "tls:account"}],
         [{"text": "♻️ Prolonger", "callback_data": "tls:renew"},
          {"text": "🔐 Verrouiller / Déverrouiller", "callback_data": "tls:lockmenu"}],
@@ -699,6 +736,16 @@ def handle_callback(chat, data):
                 [{"text": "🔒 Verrouiller", "callback_data": "tls:lock"},
                  {"text": "🔓 Déverrouiller", "callback_data": "tls:unlock"}],
                 [{"text": "⬅️ Retour", "callback_data": "tls:menu"}]]})
+            return
+        if action == "diagnose":
+            try:
+                result = subprocess.run(["/usr/local/bin/install-ssh-tls", "diagnose"],
+                                        capture_output=True, text=True, timeout=25)
+                details = (result.stdout + "\n" + result.stderr).strip()[:3000]
+                send(chat, "🔍 <b>Diagnostic SSH SSL/TLS</b>\n<pre>%s</pre>" % esc(details or "Aucune donnée"),
+                     kb=tls_kb())
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                send(chat, "❌ Diagnostic indisponible : %s" % esc(exc), kb=tls_kb())
             return
         if action in ("create", "trial") and not tls_active():
             send(chat, "⚠️ Active SSH SSL/TLS depuis le menu VPS (option 15) avant de créer un compte.",
